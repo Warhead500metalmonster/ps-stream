@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.12"
+#define APP_VERSION "1.3.13"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -2835,12 +2835,16 @@ static int hotkey_load(const char *key, int fallback)
 // H.264 where it doesn't. 360p needs it for more than the saving: chiaki can only point a frame whose
 // reference was lost at another one in H.265, and in H.264 one lost frame stopped the picture until
 // the PS5 sent a whole new one (2683 of 2683 such frames in the session of 2026-11-22 01:30).
-// Balanced keeps the 6 Mbps of its H.264 version: at 3.5 Mbps the PS5 sent at most 2 Mbps, and a
+// Balanced in H.265 allows 15 Mbps. The PS5 sends far less than the cap (5 to 7 Mbps at a 29 Mbps cap),
+// but at 6 Mbps it had no room for the frame it sends to repair a lost one. The frames behind it got
+// lost, which needed another repair: 1852 times in 38 minutes on 2026-12-01, 3 frames each, against
+// none at 28.5 Mbps the same night. The picture ran at 22 fps instead of 29.
+// Before that Balanced kept the 6 Mbps of its H.264 version: at 3.5 Mbps the PS5 sent at most 2 Mbps, and a
 // detailed game like GTA 6 turned blurry. H.265 spends the same data on a cleaner picture instead.
 static const Preset presets_hevc[] = {
 	{ 1, 30, 500, 1 },
 	{ 1, 30, 2000, 1 },
-	{ 3, 30, 6000, 1 },
+	{ 3, 30, 15000, 1 },
 	{ 4, 60, 12000, 1 },
 	{ 4, 60, 50000, 1 },
 };
@@ -2874,13 +2878,14 @@ static bool hevc_hw_supported(void)
 // before H.265 presets existed, or on another graphics card, still reads as that preset
 static void presets_follow_codec(Settings *s)
 {
-	// Balanced as 1.2.0 to 1.3.0 had it moves to today's Balanced too
-	static const Preset old_balanced = { 3, 30, 3500, 1 };
+	// Balanced as 1.2.0 to 1.3.0 and 1.3.1 to 1.3.12 had it moves to today's Balanced too
+	static const int old_balanced_kbps[] = { 3500, 6000 };
 	for(int i = 0; i < PRESET_COUNT; i++)
 	{
 		const Preset *other = g.hevc_hw ? &presets[i] : &presets_hevc[i], *now = preset_at(i);
-		bool was_balanced = i == PRESET_DEFAULT && old_balanced.res == s->res && old_balanced.fps == s->fps
-			&& old_balanced.kbps == s->kbps && old_balanced.h265 == s->h265;
+		bool was_balanced = false;
+		for(int k = 0; k < 2; k++)
+			was_balanced |= i == PRESET_DEFAULT && s->res == 3 && s->fps == 30 && s->h265 == 1 && s->kbps == old_balanced_kbps[k];
 		if((was_balanced || (other->res == s->res && other->fps == s->fps && other->kbps == s->kbps && other->h265 == s->h265))
 			&& (now->kbps != s->kbps || now->h265 != s->h265))
 		{
