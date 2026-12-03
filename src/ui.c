@@ -18,6 +18,11 @@
 #define WEAK_REPEAT_MS 300000
 // Weak windows in a row before saying a modem restart is what helps: 2 minutes, longer than a passing burst
 #define WEAK_STREAK_MODEM 4
+// 3 frames missing over and over is the loop of a bitrate too tight for the PS5's repair frames:
+// 1852 times in 38 min at 6 Mbps on 2026-12-01, none at 28.5 Mbps. Lowering the quality, as the
+// warning used to suggest, makes it worse, so then the warning offers a higher one.
+#define LOOP_GAPS3 12 // in one warning window of 30 s
+#define LOOP_RAISE_BELOW_KBPS 15000
 // The PC's leg counts as fine at most this many lost pings in 30 and no reply slower than this
 #define MODEM_OK_LOST 2
 #define MODEM_OK_MS 150
@@ -78,6 +83,8 @@ static struct {
 	int timer_ticks;
 	bool details, advanced, was_live, weak, volume_unsaved;
 	int weak_lost, weak_drops, weak_streak;
+	unsigned loop_gaps_seen, loop_gaps3_seen; // frame gap counts at the last warning window
+	bool loop; // the last warning was the 3-frame loop, so its button raises the quality
 	double loss_peak; // highest packet loss seen in the current window, for the log
 	ULONG64 wifi_in, wifi_out; // bytes the PC's Wi-Fi had moved at the last window, for the log
 	DWORD wifi_at;
@@ -1336,10 +1343,16 @@ static void status_bar(void)
 	{
 		tw -= 170;
 		int lower = preset_lower(&current); // Below the lowest quality, only dropping the video is left
-		if(pill_button(UI_LOWER, lower >= 0 ? L"Kaliteyi düşür" : L"Sadece ses", x + w - 164, y + 7, 154, 34, true, true))
+		if(pill_button(UI_LOWER, ui.loop ? L"Kaliteyi yükselt" : lower >= 0 ? L"Kaliteyi düşür" : L"Sadece ses", x + w - 164, y + 7, 154, 34, true, true))
 		{
 			ui.weak = false;
-			if(lower < 0)
+			if(ui.loop)
+			{
+				CHIAKI_LOGI(&g.log, "Quality raised from the frame loss loop warning, %d kbps to Balanced", current.kbps);
+				ui.loop = false;
+				preset_select(PRESET_DEFAULT);
+			}
+			else if(lower < 0)
 				audio_only_select();
 			else
 				preset_select(lower);
@@ -1856,6 +1869,10 @@ static void connection_watch(void)
 		snprintf(pad, sizeof(pad), ", %ld gamepad presses", (long)presses);
 	LONG modem_sent = InterlockedExchange(&g.modem_sent, 0), modem_lost = InterlockedExchange(&g.modem_lost, 0);
 	LONG modem_max = InterlockedExchange(&g.modem_max_ms, 0);
+	if(gap > g.sess_gap_max)
+		g.sess_gap_max = gap;
+	g.sess_modem_sent += modem_sent;
+	g.sess_modem_lost += modem_lost;
 	bool modem_known = modem_sent >= 10 && g.modem_answers > 0;
 	bool pc_leg_ok = modem_known && modem_lost <= MODEM_OK_LOST && modem_max <= MODEM_OK_MS;
 	char modem[64] = "";
@@ -1866,6 +1883,18 @@ static void connection_watch(void)
 	if(lost || drops || ui.loss_peak > 0 || presses)
 		CHIAKI_LOGI(&g.log, "Connection in the last %d s: %d lost frames, %d audio dropouts, packet loss peak %.0f%%, longest sound gap %ld ms%s%s%s%s%s%s",
 				WEAK_WINDOW_MS / 1000, lost, drops, ui.loss_peak * 100, (long)gap, caught_up, pad, wifi, modem, traffic, IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd) ? "" : ", window hidden");
+	// A new session starts its counts at 0
+	unsigned gaps_all = g.session.stream_connection.frame_gaps, gaps3_all = g.session.stream_connection.frame_gaps3;
+	if(gaps_all < ui.loop_gaps_seen || gaps3_all < ui.loop_gaps3_seen)
+		ui.loop_gaps_seen = ui.loop_gaps3_seen = 0;
+	unsigned gaps = gaps_all - ui.loop_gaps_seen, gaps3 = gaps3_all - ui.loop_gaps3_seen;
+	ui.loop_gaps_seen = gaps_all;
+	ui.loop_gaps3_seen = gaps3_all;
+	Settings loop_settings = settings_get();
+	bool loop_now = g.want_video && gaps3 >= LOOP_GAPS3 && gaps3 * 2 >= gaps && loop_settings.kbps < LOOP_RAISE_BELOW_KBPS
+		&& preset_at(PRESET_DEFAULT)->kbps > loop_settings.kbps;
+	if(gaps3 >= LOOP_GAPS3)
+		CHIAKI_LOGI(&g.log, "Frame loss loop: 3 frames missing %u times of %u in the last %d s at %d kbps", gaps3, gaps, WEAK_WINDOW_MS / 1000, loop_settings.kbps);
 	ui.loss_peak = 0;
 	ui.weak_lost = g.video_lost_total;
 	ui.weak_drops = g.audio_dropouts;
@@ -1883,11 +1912,12 @@ static void connection_watch(void)
 				!modem_known ? "" : pc_leg_ok ? ", PC to modem fine" : ", PC to modem weak too");
 		ui.weak = true;
 		ui.weak_shown_at = now;
+		ui.loop = loop_now;
 		// Channels 1 to 14 are 2.4 GHz, where neighbours and microwaves cause most of the loss
 		bool slow_band = g.wifi_channel >= 1 && g.wifi_channel <= 14;
 		Settings now_settings = settings_get();
 		// The video is often full screen with this window away in the tray
-		if(!long_bad && g.want_video && (!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)))
+		if(!long_bad && !loop_now && g.want_video && (!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)))
 			tray_note(L"Görüntü takılıyor. Kaliteyi düşürmek için PS Stream'i aç");
 		wchar_t better[33];
 		EnterCriticalSection(&g.lock);
@@ -1900,6 +1930,12 @@ static void connection_watch(void)
 				tray_note(L"Bağlantı 2 dakikadır kötü. Modemi kapatıp açmak genelde düzeltir");
 			set_status(pc_leg_ok ? L"Bağlantı 2 dakikadır kötü. Bilgisayarın Wi-Fi'ı sağlam, sorun PS5 ile modem arasında. Modemi kapatıp açmak genelde düzeltir"
 					: L"Bağlantı 2 dakikadır kötü. Modemi kapatıp açmak genelde düzeltir");
+		}
+		else if(loop_now)
+		{
+			if(!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd))
+				tray_note(L"Görüntü kare kaybediyor. Kaliteyi yükseltmek için PS Stream'i aç");
+			set_status(L"Görüntü takılıyor: bu kalite PS5'e kayıp kareyi onaracak yer bırakmıyor. \"Kaliteyi yükselt\" daha akıcı yapar");
 		}
 		else if(pc_leg_ok && g.want_video && preset_lower(&now_settings) >= 0)
 			set_status(L"Görüntü takılıyor. Bilgisayarın Wi-Fi'ı sağlam, sorun PS5 ile modem arasında. \"Kaliteyi düşür\" yardımcı olur");
@@ -2553,6 +2589,11 @@ static DWORD WINAPI ui_test_main(void *arg)
 		if(GetEnvironmentVariableW(L"PSSTREAM_TEST_5GHZ", NULL, 0))
 			wcscpy(g.wifi_5ghz, L"Ev_5G");
 		InterlockedExchangeAdd(&g.video_lost_total, 40);
+		if(GetEnvironmentVariableW(L"PSSTREAM_TEST_LOOP", NULL, 0))
+		{
+			g.session.stream_connection.frame_gaps += 22;
+			g.session.stream_connection.frame_gaps3 += 20;
+		}
 		Sleep(900);
 		test_log_status("weak connection");
 		test_shot(dir, L"play_weak");
@@ -2666,6 +2707,7 @@ static DWORD WINAPI demo_main(void *arg)
 	fclose(f);
 
 	g.want_audio = 1;
+	g.want_video = 1;
 	audio_settings_cb(2, 48000, NULL);
 	int16_t silence[480 * 2] = { 0 };
 	char fps_text[8] = "30";
@@ -2679,6 +2721,8 @@ static DWORD WINAPI demo_main(void *arg)
 	char drop_text[8] = "0";
 	GetEnvironmentVariableA("PSSTREAM_TEST_DROP_EVERY", drop_text, sizeof(drop_text));
 	int drop_every = atoi(drop_text);
+	// Frames in pairs, as Wi-Fi delivers them after a short hold: two at once, then a double gap
+	bool burst = GetEnvironmentVariableW(L"PSSTREAM_TEST_BURST", NULL, 0) != 0;
 	bool damaged = false;
 	char shot[MAX_PATH];
 	for(long i = 4; i <= size - 5 && !g.quit; i++)
@@ -2697,11 +2741,21 @@ static DWORD WINAPI demo_main(void *arg)
 		chiaki_ffmpeg_decoder_video_sample_cb(data + start, i - start, 0, damaged, &g.decoder);
 		audio_frame_cb(silence, 480, NULL);
 		start = i;
+		if(GetEnvironmentVariableW(L"PSSTREAM_TEST_HIDE", NULL, 0) && (count == 200 || count == 300))
+		{
+			g.want_video = count == 300;
+			Sleep(300);
+			CHIAKI_LOGI(&g.log, "Demo at frame %d: video window %s", count, IsWindowVisible(FindWindowW(NULL, tr(L"PS Stream - Görüntü"))) ? "visible" : "not visible");
+		}
 		if(++count == 45 && GetEnvironmentVariableA("PSSTREAM_TEST_SHOT", shot, sizeof(shot)))
 			g.test_video_shot = shot;
-		Sleep(1000 / fps);
+		if(!burst)
+			Sleep(1000 / fps);
+		else if(count % 2 == 0)
+			Sleep(2000 / fps);
 	}
 	CHIAKI_LOGI(&g.log, "Demo finished, frames fed: %d, queued audio bytes: %u", count, SDL_GetQueuedAudioSize(g.audio_dev));
+	CHIAKI_LOGI(&g.log, "Demo pictures shown: %ld, of them within 12 ms of the one before: %ld", (long)g.test_shown, (long)g.test_shown_close);
 	CHIAKI_LOGI(&g.log, "Demo damaged pictures held back: %ld", (long)g.damaged_held);
 	Sleep(300);
 	video_stop();
@@ -2754,6 +2808,7 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 		DWORD now = GetTickCount();
 		if((LONG)(next - now) > 0)
 			Sleep(next - now);
+		AcquireSRWLockShared(&audio_lock);
 		if(g.audio_dev)
 		{
 			Uint32 q = SDL_GetQueuedAudioSize(g.audio_dev);
@@ -2769,6 +2824,7 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 				queued_n++;
 			}
 		}
+		ReleaseSRWLockShared(&audio_lock);
 		drained += InterlockedExchange(&g.audio_drained, 0);
 	}
 	CHIAKI_LOGI(&g.log, "Audio test %s%s: %ld dropouts, silent %d ms in all (longest %d ms), %ld pieces of sound skipped, buffer %d ms, sound behind by %.0f ms on average",

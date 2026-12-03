@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.13"
+#define APP_VERSION "1.3.14"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -65,6 +65,7 @@
 #define REPO_URL L"https://github.com/Warhead500metalmonster/ps-stream"
 #define UPDATE_API_URL "https://api.github.com/repos/Warhead500metalmonster/ps-stream/releases/latest"
 #define LOG_MAX_BYTES (5 * 1024 * 1024)
+#define LOG_ARCHIVE_KEEP 12 // about a month of play, 60 MB
 #define RETRY_MAX_MS 15000
 #define RETRY_FAST_MS 2000
 #define RETRY_FAST_WINDOW_MS 60000
@@ -246,10 +247,16 @@ static struct {
 	volatile LONG modem_answers; // replies this session; a modem that never answers says nothing either way
 	volatile LONG audio_gap_max; // longest wait between two sounds since the last connection report
 	volatile LONG audio_dropouts, video_fps10, video_lost_total, ps5_standby;
+	// Totals of this session for the summary written when it ends
+	volatile LONG video_frames_total, sess_gap_max, sess_modem_sent, sess_modem_lost;
+	double sess_mbps_sum;
+	int sess_mbps_n;
 	char update_tag[32];
 	volatile LONG network_changed, regist_rejected, muted, session_live, rumble_new, rumble_left, rumble_right;
 	volatile LONG rumble_ms; // how long the last rumble lasts unless a newer one replaces it
 	volatile LONG damaged_held; // smeared pictures not shown, the last whole one kept up instead
+	volatile LONG test_shown, test_shown_close;
+	unsigned video_stream_fps; // frames a second the PS5 was asked for, to space pictures out // demo test: new pictures drawn, and drawn too soon to be seen
 	volatile LONG haptics_logged; // the first DualSense vibration of a session was logged
 	CRITICAL_SECTION pad_lock, sdl_lock;
 	wchar_t pad_name[64];
@@ -314,6 +321,50 @@ static bool log_is_noise(const char *msg)
 // Re-entrant, so a crash logged while the same thread was writing still gets written
 static CRITICAL_SECTION log_lock;
 
+static int log_name_cmp(const void *a, const void *b)
+{
+	return wcscmp(a, b);
+}
+
+// The file before log.onceki.txt goes to the "eski loglar" folder instead of being overwritten, so weeks
+// of sessions can be read back: on 2026-12-03 only 6 days were left to compare against. One file is
+// moved each time, about every 5 MB, and the oldest go once there are more than LOG_ARCHIVE_KEEP.
+static void log_archive(const wchar_t *old)
+{
+	WIN32_FILE_ATTRIBUTE_DATA info;
+	if(!GetFileAttributesExW(old, GetFileExInfoStandard, &info))
+		return;
+	wchar_t dir[MAX_PATH], dest[MAX_PATH + 64], pattern[MAX_PATH + 8];
+	swprintf(dir, MAX_PATH, L"%ls\\eski loglar", g.data_dir);
+	CreateDirectoryW(dir, NULL);
+	FILETIME local;
+	SYSTEMTIME t;
+	FileTimeToLocalFileTime(&info.ftLastWriteTime, &local);
+	FileTimeToSystemTime(&local, &t);
+	swprintf(dest, MAX_PATH + 64, L"%ls\\log-%04u-%02u-%02u_%02u%02u%02u.txt", dir, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+	if(!MoveFileExW(old, dest, 0))
+		return;
+	// Names sort by date, so after sorting the first ones are the oldest
+	swprintf(pattern, MAX_PATH + 8, L"%ls\\log-*.txt", dir);
+	static wchar_t names[256][MAX_PATH];
+	int count = 0;
+	WIN32_FIND_DATAW found;
+	HANDLE find = FindFirstFileW(pattern, &found);
+	if(find == INVALID_HANDLE_VALUE)
+		return;
+	do
+		if(count < 256)
+			wcscpy(names[count++], found.cFileName);
+	while(FindNextFileW(find, &found));
+	FindClose(find);
+	qsort(names, count, sizeof(names[0]), log_name_cmp);
+	for(int i = 0; i < count - LOG_ARCHIVE_KEEP; i++)
+	{
+		swprintf(dest, MAX_PATH + 64, L"%ls\\%ls", dir, names[i]);
+		DeleteFileW(dest);
+	}
+}
+
 // Must be called with log_lock held, or before other threads log
 static void log_open(bool rotate)
 {
@@ -327,7 +378,10 @@ static void log_open(bool rotate)
 	if(g.log_file)
 		fclose(g.log_file);
 	if(rotate)
+	{
+		log_archive(old);
 		MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING);
+	}
 	g.log_file = _wfopen(path, L"a");
 	g.log_bytes = 0;
 	if(g.log_file && _fseeki64(g.log_file, 0, SEEK_END) == 0)
@@ -377,31 +431,76 @@ static void log_cb(ChiakiLogLevel level, const char *msg, void *user)
 
 // ---------- audio ----------
 
+// Opening the sound device took 0 to 5 s in the user's sessions, and it used to happen on the thread
+// that receives everything from the PS5, so the picture and sound stood still for that long at the
+// start of each connection. A thread of its own opens it now. Whoever uses g.audio_dev holds
+// audio_lock, so the device is never swapped or closed while sound is being queued to it.
+static SRWLOCK audio_lock = SRWLOCK_INIT;
+static volatile LONG audio_opening, audio_open_again;
+
+static void audio_open_now(void)
+{
+	Settings s = settings_get();
+	uint32_t rate = g.audio_rate, channels = g.audio_channels;
+	DWORD started = GetTickCount();
+	SDL_AudioSpec want = { 0 };
+	want.freq = rate;
+	want.format = AUDIO_S16SYS;
+	want.channels = channels;
+	want.samples = 512;
+	SDL_AudioDeviceID dev = SDL_OpenAudioDevice(s.device[0] ? s.device : NULL, 0, &want, NULL, 0);
+	if(!dev && s.device[0])
+		dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+	if(!dev)
+		CHIAKI_LOGE(&g.log, "Audio device failed: %s", SDL_GetError());
+	AcquireSRWLockExclusive(&audio_lock);
+	SDL_AudioDeviceID old = g.audio_dev;
+	g.audio_dev = dev;
+	if(dev)
+	{
+		g.audio_waiting = true;
+		g.audio_refill = false;
+		if(!g.audio_target_ms)
+			g.audio_target_ms = AUDIO_TARGET_MIN_MS;
+		g.audio_last_dropout = GetTickCount();
+	}
+	ReleaseSRWLockExclusive(&audio_lock);
+	if(old)
+		SDL_CloseAudioDevice(old);
+	if(dev)
+		CHIAKI_LOGI(&g.log, "Audio device open: %u Hz, %u channels, in %lu ms", rate, channels, (unsigned long)(GetTickCount() - started));
+}
+
+static DWORD WINAPI audio_open_main(void *arg)
+{
+	(void)arg;
+	for(;;)
+	{
+		InterlockedExchange(&audio_open_again, 0);
+		audio_open_now();
+		InterlockedExchange(&audio_opening, 0);
+		// Asked again while this one was opening (another rate, a new device): open once more, unless
+		// the one who asked started a thread of its own already
+		if(!InterlockedCompareExchange(&audio_open_again, 0, 0) || InterlockedExchange(&audio_opening, 1))
+			break;
+	}
+	return 0;
+}
+
 static void audio_open(void)
 {
-	if(g.audio_dev)
-		SDL_CloseAudioDevice(g.audio_dev);
 	g.audio_opened_at = GetTickCount();
-	Settings s = settings_get();
-	SDL_AudioSpec want = { 0 };
-	want.freq = g.audio_rate;
-	want.format = AUDIO_S16SYS;
-	want.channels = g.audio_channels;
-	want.samples = 512;
-	g.audio_dev = SDL_OpenAudioDevice(s.device[0] ? s.device : NULL, 0, &want, NULL, 0);
-	if(!g.audio_dev && s.device[0])
-		g.audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
-	if(!g.audio_dev)
-	{
-		CHIAKI_LOGE(&g.log, "Audio device failed: %s", SDL_GetError());
+	InterlockedExchange(&audio_open_again, 1);
+	if(InterlockedExchange(&audio_opening, 1))
 		return;
+	HANDLE thread = CreateThread(NULL, 0, audio_open_main, NULL, 0, NULL);
+	if(thread)
+		CloseHandle(thread);
+	else
+	{
+		InterlockedExchange(&audio_opening, 0);
+		audio_open_now();
 	}
-	CHIAKI_LOGI(&g.log, "Audio device open: %u Hz, %u channels", g.audio_rate, g.audio_channels);
-	g.audio_waiting = true;
-	g.audio_refill = false;
-	if(!g.audio_target_ms)
-		g.audio_target_ms = AUDIO_TARGET_MIN_MS;
-	g.audio_last_dropout = GetTickCount();
 }
 
 static void audio_settings_cb(uint32_t channels, uint32_t rate, void *user)
@@ -414,7 +513,16 @@ static void audio_settings_cb(uint32_t channels, uint32_t rate, void *user)
 	audio_open();
 }
 
+static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user);
+
 static void audio_frame_cb(int16_t *buf, size_t samples_count, void *user)
+{
+	AcquireSRWLockExclusive(&audio_lock);
+	audio_frame_locked(buf, samples_count, user);
+	ReleaseSRWLockExclusive(&audio_lock);
+}
+
+static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 {
 	(void)user;
 	// This runs on the thread that receives everything from the PS5. A game downloading or unpacking
@@ -435,7 +543,8 @@ static void audio_frame_cb(int16_t *buf, size_t samples_count, void *user)
 	g.last_rx = arrived;
 	// A headset that was unplugged leaves the device stopped for good, and with no device at all
 	// this runs a hundred times a second, so only try every so often
-	bool device_gone = !g.audio_dev || SDL_GetAudioDeviceStatus(g.audio_dev) == SDL_AUDIO_STOPPED;
+	// A device still being opened isn't gone: opening took over 2 s at times, and was started twice
+	bool device_gone = !audio_opening && (!g.audio_dev || SDL_GetAudioDeviceStatus(g.audio_dev) == SDL_AUDIO_STOPPED);
 	if(g.audio_rate && (InterlockedExchange(&g.audio_reopen, 0) || (device_gone && GetTickCount() - g.audio_opened_at >= AUDIO_REOPEN_MS)))
 		audio_open();
 	if(!g.audio_dev)
@@ -598,6 +707,15 @@ static void audio_frame_cb(int16_t *buf, size_t samples_count, void *user)
 // Longest the last whole picture stays up while the ones coming are built on a lost frame. The PS5
 // usually sends a whole one within half a second of being asked.
 #define DAMAGED_HOLD_MS 1000
+// Wi-Fi hands over frames in bursts. Taking only the newest of a burst threw the others away (275 of
+// 600 frames in the burst demo), and two drawn within one refresh of the screen show as one. Frames
+// now wait in a short queue and are drawn at least this share of a frame's time apart; with more
+// waiting, closer together so the queue drains. A full queue lets the oldest go, so the delay stays
+// under a few frames.
+#define VIDEO_QUEUE_MAX 3
+#define VIDEO_PACE_SHARE 0.75
+#define VIDEO_PACE_BEHIND_SHARE 0.5
+#define VIDEO_PACE_MIN_MS 12.0
 
 static bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
@@ -1154,6 +1272,11 @@ static DWORD WINAPI video_thread_main(void *arg)
 	LONG pictures = 0, stall_fed = g.frames_fed, stall_pictures = 0, stall_asks = 0;
 	double stall_since = now_ms(), stall_asked_at = 0;
 	double damaged_since = 0; // when pictures built on a lost frame started coming, 0 while they're whole
+	AVFrame *queue[VIDEO_QUEUE_MAX];
+	int queue_n = 0;
+	double show_at = 0; // when the next queued picture may be drawn
+	double frame_ms = 1000.0 / (g.video_stream_fps ? g.video_stream_fps : 30);
+	bool window_shown = !g.test_hidden;
 	while((renderer || on_gpu) && !g.video_stop)
 	{
 		// Frames going in with no picture coming out: ask the PS5 for a fresh picture to start from,
@@ -1178,8 +1301,28 @@ static DWORD WINAPI video_thread_main(void *arg)
 			stall_asked_at = now_ms();
 		}
 
+		// Video turned off keeps the connection and hides the window; on again shows it at once
+		bool show_window = g.want_video != 0;
+		if(window && !g.test_hidden && show_window != window_shown)
+		{
+			window_shown = show_window;
+			if(show_window)
+			{
+				SDL_ShowWindow(window);
+				dirty = true;
+			}
+			else
+				SDL_HideWindow(window);
+			CHIAKI_LOGI(&g.log, "Video window %s", show_window ? "shown" : "hidden");
+		}
 		SDL_Event e;
-		if(SDL_WaitEventTimeout(&e, 100))
+		int wait_ms = 100;
+		if(queue_n)
+		{
+			double left = show_at - now_ms();
+			wait_ms = left <= 0 ? 0 : left >= 100 ? 100 : (int)left + 1;
+		}
+		if(SDL_WaitEventTimeout(&e, wait_ms))
 		{
 			do
 			{
@@ -1215,30 +1358,52 @@ static DWORD WINAPI video_thread_main(void *arg)
 		}
 		if(InterlockedExchange(&g.frame_pending, 0))
 		{
-			int32_t lost;
-			double t0 = now_ms();
-			ChiakiFfmpegFrame frame = chiaki_ffmpeg_decoder_pull_frame(&g.decoder, &lost);
-			AVFrame *f = frame.frame;
-			if(f)
-				pictures++;
-			// A picture decoded against a lost frame comes out smeared, and so does every one built on it
-			// until the PS5 sends something whole: that was the oil-painting look of the GTA 6 sessions of
-			// 2026-11-19. The last whole picture stays up instead, but not for long, as a picture that
-			// moves on smeared is still better than one that stands still.
-			if(f && (f->decode_error_flags & 1) && (last || texture))
+			// Everything the decoder has, oldest first, into the queue
+			for(;;)
 			{
-				if(!damaged_since)
-					damaged_since = now_ms();
-				if(now_ms() - damaged_since < DAMAGED_HOLD_MS)
+				int32_t lost;
+				double t0 = now_ms();
+				ChiakiFfmpegFrame frame = chiaki_ffmpeg_decoder_pull_frame_one(&g.decoder, &lost);
+				AVFrame *f = frame.frame;
+				stat_pull += now_ms() - t0;
+				stat_lost += lost;
+				if(!f)
+					break;
+				pictures++;
+				// A picture decoded against a lost frame comes out smeared, and so does every one built on it
+				// until the PS5 sends something whole: that was the oil-painting look of the GTA 6 sessions of
+				// 2026-11-19. The last whole picture stays up instead, but not for long, as a picture that
+				// moves on smeared is still better than one that stands still.
+				if((f->decode_error_flags & 1) && (last || texture || queue_n))
 				{
-					av_frame_free(&f);
-					InterlockedIncrement(&g.damaged_held);
+					if(!damaged_since)
+						damaged_since = now_ms();
+					if(now_ms() - damaged_since < DAMAGED_HOLD_MS)
+					{
+						av_frame_free(&f);
+						InterlockedIncrement(&g.damaged_held);
+						continue;
+					}
 				}
+				else
+					damaged_since = 0;
+				if(queue_n == VIDEO_QUEUE_MAX)
+				{
+					av_frame_free(&queue[0]);
+					memmove(queue, queue + 1, (VIDEO_QUEUE_MAX - 1) * sizeof(queue[0]));
+					queue_n--;
+				}
+				queue[queue_n++] = f;
 			}
-			else if(f)
-				damaged_since = 0;
-			stat_pull += now_ms() - t0;
-			stat_lost += lost;
+		}
+		if(queue_n && now_ms() >= show_at)
+		{
+			AVFrame *f = queue[0];
+			memmove(queue, queue + 1, (VIDEO_QUEUE_MAX - 1) * sizeof(queue[0]));
+			queue_n--;
+			double spacing = frame_ms * (queue_n ? VIDEO_PACE_BEHIND_SHARE : VIDEO_PACE_SHARE);
+			show_at = now_ms() + (spacing > VIDEO_PACE_MIN_MS ? spacing : VIDEO_PACE_MIN_MS);
+			double t0;
 			if(f && on_gpu && f->format != AV_PIX_FMT_D3D11)
 			{
 				// Not a frame the GPU path can take, so SDL draws from here on
@@ -1307,6 +1472,18 @@ static DWORD WINAPI video_thread_main(void *arg)
 		if(dirty && on_gpu)
 		{
 			double t0 = now_ms();
+#ifdef PSSTREAM_TEST
+			static double shown_at;
+			static AVFrame *shown;
+			if(last && last != shown)
+			{
+				InterlockedIncrement(&g.test_shown);
+				if(t0 - shown_at < 12)
+					InterlockedIncrement(&g.test_shown_close);
+				shown_at = t0;
+				shown = last;
+			}
+#endif
 			if(last && !gpu_draw(&gpu, last))
 			{
 				// Some drivers can't run the video processor; a black window would be worse than the copy
@@ -1360,6 +1537,9 @@ static DWORD WINAPI video_thread_main(void *arg)
 			double fps = stat_frames * 1000.0 / (now_ms() - stat_start);
 			g.video_fps10 = (LONG)(fps * 10);
 			InterlockedExchangeAdd(&g.video_lost_total, stat_lost);
+			InterlockedExchangeAdd(&g.video_frames_total, stat_frames);
+			g.sess_mbps_sum += g.session.stream_connection.measured_bitrate;
+			g.sess_mbps_n++;
 			if(stat_lost || ++stat_windows >= STATS_LOG_EVERY)
 			{
 				stat_windows = 0;
@@ -1373,6 +1553,8 @@ static DWORD WINAPI video_thread_main(void *arg)
 			stat_start = now_ms();
 		}
 	}
+	while(queue_n)
+		av_frame_free(&queue[--queue_n]);
 	av_frame_free(&sw_frame);
 	av_frame_free(&last);
 	if(on_gpu)
@@ -1436,6 +1618,7 @@ static bool video_start(ChiakiCodec codec, unsigned int fps, bool hw)
 		return false;
 	g.video_stop = 0;
 	g.frame_pending = 0;
+	g.video_stream_fps = fps;
 	ResetEvent(g.video_ready);
 	g.video_thread = CreateThread(NULL, 0, video_thread_main, NULL, 0, NULL);
 	// SDL's event queue must exist before the decoder pushes to it
@@ -1820,6 +2003,29 @@ static DWORD WINAPI gamepad_main(void *arg)
 
 // ---------- session ----------
 
+// One line per session with what the 30 s reports say piece by piece, so sessions and days can be
+// compared at a glance. The 3-frame gaps are the loop that broke up the picture at low bitrates.
+static void session_summary(void)
+{
+	if(!g.connected)
+		return;
+	double minutes = (GetTickCount() - g.connected_at) / 60000.0;
+	if(minutes < 0.1)
+		return;
+	// The video receiver is freed by now; the stream connection kept its counts
+	unsigned gaps = g.session.stream_connection.frame_gaps, gaps3 = g.session.stream_connection.frame_gaps3;
+	char video[160] = "audio only";
+	if(!g.audio_only)
+		snprintf(video, sizeof(video), "%.1f fps, %.1f lost frames a minute, frames missing %u times (%u of them exactly 3 frames), %.1f Mbps on average",
+				g.video_frames_total / (minutes * 60), g.video_lost_total / minutes, gaps, gaps3,
+				g.sess_mbps_n ? g.sess_mbps_sum / g.sess_mbps_n : 0.0);
+	char modem[64] = "";
+	if(g.sess_modem_sent)
+		snprintf(modem, sizeof(modem), ", modem ping lost %ld of %ld", (long)g.sess_modem_lost, (long)g.sess_modem_sent);
+	CHIAKI_LOGI(&g.log, "Session summary: %.1f min, %s, %.2f audio dropouts a minute, longest sound gap %ld ms%s",
+			minutes, video, g.audio_dropouts / minutes, (long)g.sess_gap_max, modem);
+}
+
 static void session_event_cb(ChiakiEvent *event, void *user)
 {
 	(void)user;
@@ -1848,6 +2054,7 @@ static void session_event_cb(ChiakiEvent *event, void *user)
 			g.quit_reason = event->quit.reason;
 			CHIAKI_LOGI(&g.log, "Session quit: %s (%s)", chiaki_quit_reason_string(event->quit.reason),
 					event->quit.reason_str ? event->quit.reason_str : "");
+			session_summary();
 			g.ended = 1;
 			SetEvent(g.wake);
 			break;
@@ -1976,6 +2183,12 @@ static bool session_start(bool video, const Settings *s, bool safe)
 	g.audio_rx_at = 0;
 	g.video_fps10 = 0;
 	g.video_lost_total = 0;
+	g.video_frames_total = 0;
+	g.sess_gap_max = 0;
+	g.sess_modem_sent = 0;
+	g.sess_modem_lost = 0;
+	g.sess_mbps_sum = 0;
+	g.sess_mbps_n = 0;
 	ChiakiErrorCode err = chiaki_session_init(&g.session, &info, &g.log);
 	if(err != CHIAKI_ERR_SUCCESS)
 	{
@@ -2044,12 +2257,14 @@ static void session_stop(bool video)
 	if(video)
 		video_stop();
 	chiaki_opus_decoder_fini(&g.opus);
+	AcquireSRWLockExclusive(&audio_lock);
 	if(g.audio_dev)
 	{
 		SDL_PauseAudioDevice(g.audio_dev, 1);
 		SDL_ClearQueuedAudio(g.audio_dev);
 		g.audio_waiting = true;
 	}
+	ReleaseSRWLockExclusive(&audio_lock);
 }
 
 static const wchar_t *quit_reason_text(ChiakiQuitReason reason)
@@ -2490,6 +2705,7 @@ static DWORD WINAPI worker_main(void *arg)
 {
 	(void)arg;
 	bool running = false, run_video = false, safe = false, waiting = false, hold_status = false;
+	bool video_shown = false; // the video window of a connection with video is showing, not hidden
 	int fails = 0;
 	Settings run = { 0 };
 	DWORD retry_at = 0, trying_since = 0, wake_at = 0;
@@ -2573,7 +2789,17 @@ static DWORD WINAPI worker_main(void *arg)
 			}
 			bool ended = InterlockedExchange(&g.ended, 0) != 0;
 			bool changed = stream_changed(&s, &run, run_video);
-			if(ended || !want_any || want_video != run_video || changed)
+			// Turning video off keeps a connection that has video: its window only hides and the sound
+			// goes on, so turning it back on is instant. Reconnecting took 7 to 21 s each way in the
+			// user's sessions, as the PS5 says "in use" for a while after the last connection.
+			if(running && run_video && want_video != video_shown && !ended && want_any && !changed)
+			{
+				video_shown = want_video;
+				CHIAKI_LOGI(&g.log, "Video %s, the connection stays", want_video ? "shown again" : "hidden");
+				if(g.connected)
+					set_status(want_video ? L"Bağlandı. Görüntü açık" : L"Bağlandı. Ses açık, görüntü gizli (açınca anında gelir)");
+			}
+			if(ended || !want_any || (want_video && !run_video) || changed)
 			{
 				bool was_connected = g.connected != 0;
 				ChiakiQuitReason reason = g.quit_reason;
@@ -2717,6 +2943,7 @@ static DWORD WINAPI worker_main(void *arg)
 				g.ps5_standby = 0;
 			}
 			set_status(L"Bağlanıyor...");
+			video_shown = want_video;
 			if(session_start(want_video, &s, safe))
 			{
 				running = true;
