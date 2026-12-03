@@ -65,6 +65,21 @@ jobs:
         # Also writes THIRD-PARTY-NOTICES.txt for the zip
         run: ./build.sh
 
+      # A release only goes out if these pass. chiaki-ng's own tests cover the protocol code the patch
+      # changes; the app tests replay situations that once went wrong, against a stand-in for the PS5.
+      - name: Test chiaki-ng
+        timeout-minutes: 10
+        run: |
+          work="$(cygpath -F 40)/ps-stream-build"
+          bash scripts/unit_tests.sh "$work/build" "$work/chiaki-ng"
+
+      - name: Test the app
+        timeout-minutes: 5
+        run: |
+          work="$(cygpath -F 40)/ps-stream-build"
+          cmake --build "$work/build" --target ps-stream-test
+          python -I scripts/app_tests.py "$work/build/ps-stream-test.exe" "$(cygpath -u "$RUNNER_TEMP")/app-tests"
+
       # sdl2-compat shows a message box when SDL3.dll is missing, which would hang here, hence the limit
       - name: Check the package starts
         shell: pwsh

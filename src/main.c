@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.14"
+#define APP_VERSION "1.3.15"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -224,7 +224,6 @@ static struct {
 	volatile LONG want_audio, want_video, quit;
 	volatile LONG wifi_channel; // 0 when unknown or not on Wi-Fi
 	volatile LONG wifi_signal; // percent; WIFI_UNKNOWN when not measured, WIFI_NONE with no Wi-Fi connected
-	wchar_t wifi_5ghz[33]; // a saved 5 GHz network in reach while this PC sits on 2.4 GHz, guarded by lock
 	volatile LONG wifi_moved_at; // GetTickCount when the router moved its Wi-Fi to another channel mid-session, 0 for never
 	volatile LONG ended, connected, fatal, audio_reopen;
 	ChiakiQuitReason quit_reason;
@@ -326,30 +325,16 @@ static int log_name_cmp(const void *a, const void *b)
 	return wcscmp(a, b);
 }
 
-// The file before log.onceki.txt goes to the "eski loglar" folder instead of being overwritten, so weeks
-// of sessions can be read back: on 2026-12-03 only 6 days were left to compare against. One file is
-// moved each time, about every 5 MB, and the oldest go once there are more than LOG_ARCHIVE_KEEP.
-static void log_archive(const wchar_t *old)
+// Deletes all but the newest `keep` files matching `pattern` in `dir`. The names carry the date, so
+// after sorting the first ones are the oldest.
+static void keep_newest(const wchar_t *dir, const wchar_t *pattern, int keep)
 {
-	WIN32_FILE_ATTRIBUTE_DATA info;
-	if(!GetFileAttributesExW(old, GetFileExInfoStandard, &info))
-		return;
-	wchar_t dir[MAX_PATH], dest[MAX_PATH + 64], pattern[MAX_PATH + 8];
-	swprintf(dir, MAX_PATH, L"%ls\\eski loglar", g.data_dir);
-	CreateDirectoryW(dir, NULL);
-	FILETIME local;
-	SYSTEMTIME t;
-	FileTimeToLocalFileTime(&info.ftLastWriteTime, &local);
-	FileTimeToSystemTime(&local, &t);
-	swprintf(dest, MAX_PATH + 64, L"%ls\\log-%04u-%02u-%02u_%02u%02u%02u.txt", dir, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
-	if(!MoveFileExW(old, dest, 0))
-		return;
-	// Names sort by date, so after sorting the first ones are the oldest
-	swprintf(pattern, MAX_PATH + 8, L"%ls\\log-*.txt", dir);
 	static wchar_t names[256][MAX_PATH];
+	wchar_t path[MAX_PATH * 2];
 	int count = 0;
 	WIN32_FIND_DATAW found;
-	HANDLE find = FindFirstFileW(pattern, &found);
+	swprintf(path, MAX_PATH * 2, L"%ls\\%ls", dir, pattern);
+	HANDLE find = FindFirstFileW(path, &found);
 	if(find == INVALID_HANDLE_VALUE)
 		return;
 	do
@@ -358,11 +343,31 @@ static void log_archive(const wchar_t *old)
 	while(FindNextFileW(find, &found));
 	FindClose(find);
 	qsort(names, count, sizeof(names[0]), log_name_cmp);
-	for(int i = 0; i < count - LOG_ARCHIVE_KEEP; i++)
+	for(int i = 0; i < count - keep; i++)
 	{
-		swprintf(dest, MAX_PATH + 64, L"%ls\\%ls", dir, names[i]);
-		DeleteFileW(dest);
+		swprintf(path, MAX_PATH * 2, L"%ls\\%ls", dir, names[i]);
+		DeleteFileW(path);
 	}
+}
+
+// The file before log.onceki.txt goes to the "eski loglar" folder instead of being overwritten, so weeks
+// of sessions can be read back: on 2026-12-03 only 6 days were left to compare against. One file is
+// moved each time, about every 5 MB, and the oldest go once there are more than LOG_ARCHIVE_KEEP.
+static void log_archive(const wchar_t *old)
+{
+	WIN32_FILE_ATTRIBUTE_DATA info;
+	if(!GetFileAttributesExW(old, GetFileExInfoStandard, &info))
+		return;
+	wchar_t dir[MAX_PATH], dest[MAX_PATH + 64];
+	swprintf(dir, MAX_PATH, L"%ls\\eski loglar", g.data_dir);
+	CreateDirectoryW(dir, NULL);
+	FILETIME local;
+	SYSTEMTIME t;
+	FileTimeToLocalFileTime(&info.ftLastWriteTime, &local);
+	FileTimeToSystemTime(&local, &t);
+	swprintf(dest, MAX_PATH + 64, L"%ls\\log-%04u-%02u-%02u_%02u%02u%02u.txt", dir, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+	if(MoveFileExW(old, dest, 0))
+		keep_newest(dir, L"log-*.txt", LOG_ARCHIVE_KEEP);
 }
 
 // Must be called with log_lock held, or before other threads log
@@ -2377,53 +2382,6 @@ static void wifi_read_link(void)
 	g.wifi_channel = channel_number;
 }
 
-// Telling someone on 2.4 GHz to "use 5 GHz" only helps if they know which network that is. This
-// names one Windows already has a password for and that's strong enough here to be worth it.
-static void wifi_find_5ghz(const GUID *id, const DOT11_SSID *current)
-{
-	wchar_t best[33] = L"";
-	ULONG best_quality = 0;
-	WLAN_AVAILABLE_NETWORK_LIST *nets = NULL;
-	if(WlanGetAvailableNetworkList(g.wlan, id, 0, NULL, &nets) == ERROR_SUCCESS && nets)
-	{
-		for(DWORD i = 0; i < nets->dwNumberOfItems; i++)
-		{
-			WLAN_AVAILABLE_NETWORK *net = &nets->Network[i];
-			if(!(net->dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE) || !net->dot11Ssid.uSSIDLength
-				|| net->dot11Ssid.uSSIDLength > DOT11_SSID_MAX_LENGTH)
-				continue;
-			// The same name on 5 GHz is Windows' own choice to make
-			if(net->dot11Ssid.uSSIDLength == current->uSSIDLength
-				&& memcmp(net->dot11Ssid.ucSSID, current->ucSSID, current->uSSIDLength) == 0)
-				continue;
-			WLAN_BSS_LIST *bss = NULL;
-			if(WlanGetNetworkBssList(g.wlan, id, &net->dot11Ssid, net->dot11BssType, net->bSecurityEnabled, NULL, &bss) != ERROR_SUCCESS || !bss)
-				continue;
-			for(DWORD b = 0; b < bss->dwNumberOfItems; b++)
-			{
-				WLAN_BSS_ENTRY *entry = &bss->wlanBssEntries[b];
-				// 5 and 6 GHz; through a wall or two they fade fast, so a weak one isn't worth moving to
-				if(entry->ulChCenterFrequency >= 4900000 && entry->uLinkQuality >= 45 && entry->uLinkQuality > best_quality)
-				{
-					best_quality = entry->uLinkQuality;
-					char ssid[DOT11_SSID_MAX_LENGTH + 1];
-					memcpy(ssid, net->dot11Ssid.ucSSID, net->dot11Ssid.uSSIDLength);
-					ssid[net->dot11Ssid.uSSIDLength] = 0;
-					if(!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ssid, -1, best, 33))
-						MultiByteToWideChar(CP_ACP, 0, ssid, -1, best, 33);
-				}
-			}
-			WlanFreeMemory(bss);
-		}
-		WlanFreeMemory(nets);
-	}
-	EnterCriticalSection(&g.lock);
-	wcscpy(g.wifi_5ghz, best);
-	LeaveCriticalSection(&g.lock);
-	if(best[0])
-		CHIAKI_LOGI(&g.log, "A saved 5 GHz network is in reach, signal %lu%%", best_quality);
-}
-
 static void wifi_tune(bool on)
 {
 	if(!on)
@@ -2473,8 +2431,6 @@ static void wifi_tune(bool on)
 			g.wifi_signal = (LONG)link->wlanAssociationAttributes.wlanSignalQuality;
 		if(have_link && have_channel)
 			wifi_note_channel(link->wlanAssociationAttributes.dot11Bssid, *channel, false);
-		if(have_link && have_channel && *channel >= 1 && *channel <= 14)
-			wifi_find_5ghz(id, &link->wlanAssociationAttributes.dot11Ssid);
 		if(have_link)
 			CHIAKI_LOGI(&g.log, "Wi-Fi link: signal %lu%%, receive %lu Mbps, send %lu Mbps, channel %lu",
 					link->wlanAssociationAttributes.wlanSignalQuality, link->wlanAssociationAttributes.ulRxRate / 1000,
@@ -2815,8 +2771,14 @@ static DWORD WINAPI worker_main(void *arg)
 						safe = true;
 						CHIAKI_LOGI(&g.log, "The PS5 refused the stream, trying again with at least %d kbps", SAFE_KBPS);
 					}
-					if(g.fatal || quit_reason_is_final(reason) || !s.reconnect)
+					// "Auto reconnect" is about a connection that dropped. Getting connected in the first place
+					// is always retried: with the setting off, the PS5's "in use" for a few seconds after
+					// the previous connection turned everything off, and from 2026-11-27 to 12-03 the user
+					// clicked again and restarted the app over and over instead.
+					if(g.fatal || quit_reason_is_final(reason) || (!s.reconnect && was_connected))
 					{
+						CHIAKI_LOGI(&g.log, "Connection ended (%s), not trying again: %s", chiaki_quit_reason_string(reason),
+							g.fatal ? "needs the user" : quit_reason_is_final(reason) ? "can't work" : "auto reconnect is off");
 						if(!g.fatal)
 							set_status(quit_reason_is_final(reason) ? quit_reason_text(reason) : L"Bağlantı koptu");
 						g.fatal = 0;
@@ -2844,8 +2806,10 @@ static DWORD WINAPI worker_main(void *arg)
 					if(wcscmp(text, L"Bağlantı yok, tekrar deneniyor...") == 0)
 						text = early ? L"PS5'e bağlanılıyor..." : L"PS5'e ulaşılamıyor. Açık mı? Denemeye devam ediyorum";
 					// The PS5 stays "in use" for seconds after our own previous connection
-					if(reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE && GetTickCount() - trying_since < IN_USE_QUIET_MS)
-						text = L"PS5'e bağlanılıyor...";
+					if(reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE)
+						text = GetTickCount() - trying_since < IN_USE_QUIET_MS ? L"PS5'e bağlanılıyor..."
+							// Longer than our own leftover connection lasts: Chiaki or PS Remote Play has it
+							: L"PS5 başka bir uygulamada açık (Chiaki, PS Remote Play?). Onu kapatınca bağlanacağım";
 					set_status(text);
 					CHIAKI_LOGI(&g.log, "Connection attempt failed (%s), %d in a row, next in %d ms", chiaki_quit_reason_string(reason), fails, delay);
 				}

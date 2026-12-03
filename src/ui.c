@@ -4,6 +4,8 @@
 #include <objidl.h>
 #include <gdiplus.h>
 #include <dwmapi.h>
+#include <dbghelp.h>
+#include <psapi.h>
 #include <math.h>
 #include <shellapi.h>
 
@@ -1919,10 +1921,6 @@ static void connection_watch(void)
 		// The video is often full screen with this window away in the tray
 		if(!long_bad && !loop_now && g.want_video && (!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)))
 			tray_note(L"Görüntü takılıyor. Kaliteyi düşürmek için PS Stream'i aç");
-		wchar_t better[33];
-		EnterCriticalSection(&g.lock);
-		wcscpy(better, g.wifi_5ghz);
-		LeaveCriticalSection(&g.lock);
 		LONG moved_at = g.wifi_moved_at;
 		if(long_bad)
 		{
@@ -1956,21 +1954,13 @@ static void connection_watch(void)
 					: L"Ses kesiliyor. Wi-Fi sinyali zayıf (%%%ld); bilgisayarı modeme yaklaştırmak çok iyi gelir"), (long)signal);
 			set_status(text);
 		}
-		else if(slow_band && better[0])
-		{
-			// Translated here, since the network's name makes it a text of its own
-			wchar_t text[256];
-			swprintf(text, 256, tr(g.want_video ? L"Görüntü takılıyor. Bilgisayar 2.4 GHz'de; \"%ls\" 5 GHz ağına bağlanmak çok iyi gelir"
-					: L"Ses kesiliyor. Bilgisayar 2.4 GHz'de; \"%ls\" 5 GHz ağına bağlanmak çok iyi gelir"), better);
-			set_status(text);
-		}
 		else if(g.want_video && preset_lower(&now_settings) >= 0)
 			// What helps right away on any Wi-Fi, and the button for it is next to this text
 			set_status(L"Görüntü takılıyor. Wi-Fi bu kaliteyi taşıyamıyor; \"Kaliteyi düşür\" görüntüyü akıcı yapar");
 		else if(g.want_video)
-			set_status(slow_band ? L"Görüntü takılıyor. Bilgisayar 2.4 GHz Wi-Fi'de, 5 GHz ağa geçmek çok iyi gelir" : L"Bağlantı zayıf, görüntü kare kaybediyor");
+			set_status(L"Bağlantı zayıf, görüntü kare kaybediyor");
 		else
-			set_status(slow_band ? L"Ses kesiliyor. Bilgisayar 2.4 GHz Wi-Fi'de, 5 GHz ağa geçmek çok iyi gelir" : L"Wi-Fi zayıf, ses kesiliyor. Modeme yaklaşmak veya 5 GHz'e geçmek iyi gelir");
+			set_status(L"Wi-Fi zayıf, ses kesiliyor. Modeme yaklaşmak iyi gelir");
 	}
 	if(was_weak != ui.weak)
 		ui_frame();
@@ -2586,8 +2576,6 @@ static DWORD WINAPI ui_test_main(void *arg)
 		}
 		ui.weak_checked_at -= WEAK_WINDOW_MS;
 		g.wifi_channel = 6;
-		if(GetEnvironmentVariableW(L"PSSTREAM_TEST_5GHZ", NULL, 0))
-			wcscpy(g.wifi_5ghz, L"Ev_5G");
 		InterlockedExchangeAdd(&g.video_lost_total, 40);
 		if(GetEnvironmentVariableW(L"PSSTREAM_TEST_LOOP", NULL, 0))
 		{
@@ -2725,34 +2713,53 @@ static DWORD WINAPI demo_main(void *arg)
 	bool burst = GetEnvironmentVariableW(L"PSSTREAM_TEST_BURST", NULL, 0) != 0;
 	bool damaged = false;
 	char shot[MAX_PATH];
-	for(long i = 4; i <= size - 5 && !g.quit; i++)
+	// A soak test plays the clip over and over, and says after each round how much memory, how many
+	// handles and how many GDI objects the app holds: a leak shows up as one of them only growing.
+	char repeat_text[12] = "1";
+	GetEnvironmentVariableA("PSSTREAM_TEST_REPEAT", repeat_text, sizeof(repeat_text));
+	int repeats = atoi(repeat_text) > 1 ? atoi(repeat_text) : 1;
+	for(int round = 0; round < repeats && !g.quit; round++)
 	{
-		bool aud = data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1
-			&& (hevc ? (data[i + 4] >> 1 & 0x3f) == 35 : (data[i + 4] & 0x1f) == 9);
-		if(i != size - 5 && !aud)
-			continue;
-		// A lost frame every so many: from that count on frames are marked as built on it until the next
-		// I frame, as the video receiver marks them. They are still fed whole: the receiver hands the
-		// decoder a stand-in reference, so the decoder gets every frame there too.
-		if(drop_every && count > 0 && count % drop_every == 0)
-			damaged = true;
-		if(demo_frame_is_intra(data + start, i - start, hevc))
-			damaged = false;
-		chiaki_ffmpeg_decoder_video_sample_cb(data + start, i - start, 0, damaged, &g.decoder);
-		audio_frame_cb(silence, 480, NULL);
-		start = i;
-		if(GetEnvironmentVariableW(L"PSSTREAM_TEST_HIDE", NULL, 0) && (count == 200 || count == 300))
+		start = 0;
+		for(long i = 4; i <= size - 5 && !g.quit; i++)
 		{
-			g.want_video = count == 300;
-			Sleep(300);
-			CHIAKI_LOGI(&g.log, "Demo at frame %d: video window %s", count, IsWindowVisible(FindWindowW(NULL, tr(L"PS Stream - Görüntü"))) ? "visible" : "not visible");
+			bool aud = data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1
+				&& (hevc ? (data[i + 4] >> 1 & 0x3f) == 35 : (data[i + 4] & 0x1f) == 9);
+			if(i != size - 5 && !aud)
+				continue;
+			// A lost frame every so many: from that count on frames are marked as built on it until the next
+			// I frame, as the video receiver marks them. They are still fed whole: the receiver hands the
+			// decoder a stand-in reference, so the decoder gets every frame there too.
+			if(drop_every && count > 0 && count % drop_every == 0)
+				damaged = true;
+			if(demo_frame_is_intra(data + start, i - start, hevc))
+				damaged = false;
+			chiaki_ffmpeg_decoder_video_sample_cb(data + start, i - start, 0, damaged, &g.decoder);
+			audio_frame_cb(silence, 480, NULL);
+			start = i;
+			if(GetEnvironmentVariableW(L"PSSTREAM_TEST_HIDE", NULL, 0) && (count % 600 == 200 || count % 600 == 300))
+			{
+				g.want_video = count % 600 == 300;
+				Sleep(300);
+				CHIAKI_LOGI(&g.log, "Demo at frame %d: video window %s", count, IsWindowVisible(FindWindowW(NULL, tr(L"PS Stream - Görüntü"))) ? "visible" : "not visible");
+			}
+			if(++count == 45 && GetEnvironmentVariableA("PSSTREAM_TEST_SHOT", shot, sizeof(shot)))
+				g.test_video_shot = shot;
+			if(!burst)
+				Sleep(1000 / fps);
+			else if(count % 2 == 0)
+				Sleep(2000 / fps);
 		}
-		if(++count == 45 && GetEnvironmentVariableA("PSSTREAM_TEST_SHOT", shot, sizeof(shot)))
-			g.test_video_shot = shot;
-		if(!burst)
-			Sleep(1000 / fps);
-		else if(count % 2 == 0)
-			Sleep(2000 / fps);
+		if(repeats > 1)
+		{
+			PROCESS_MEMORY_COUNTERS memory = { .cb = sizeof(memory) };
+			DWORD handles = 0;
+			K32GetProcessMemoryInfo(GetCurrentProcess(), &memory, sizeof(memory));
+			GetProcessHandleCount(GetCurrentProcess(), &handles);
+			CHIAKI_LOGI(&g.log, "Soak round %d of %d: %d frames, memory %.1f MB, handles %lu, GDI objects %lu, user objects %lu",
+				round + 1, repeats, count, memory.PagefileUsage / 1048576.0, handles,
+				GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS));
+		}
 	}
 	CHIAKI_LOGI(&g.log, "Demo finished, frames fed: %d, queued audio bytes: %u", count, SDL_GetQueuedAudioSize(g.audio_dev));
 	CHIAKI_LOGI(&g.log, "Demo pictures shown: %ld, of them within 12 ms of the one before: %ld", (long)g.test_shown, (long)g.test_shown_close);
@@ -2834,6 +2841,38 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 }
 #endif
 
+// The log line says where a crash happened, a dump says how it got there. Windows kept one of its own
+// for the 1.3.9 crash only by chance, so the app writes its own next to the old logs, newest 3 kept.
+#define CRASH_DUMPS_KEEP 3
+typedef BOOL (WINAPI *MiniDumpWriteDumpFn)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE, PMINIDUMP_EXCEPTION_INFORMATION,
+	PMINIDUMP_USER_STREAM_INFORMATION, PMINIDUMP_CALLBACK_INFORMATION);
+
+static void crash_dump(EXCEPTION_POINTERS *info)
+{
+	HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll");
+	MiniDumpWriteDumpFn write_dump = dbghelp ? (MiniDumpWriteDumpFn)(void *)GetProcAddress(dbghelp, "MiniDumpWriteDump") : NULL;
+	if(!write_dump)
+		return;
+	wchar_t dir[MAX_PATH], path[MAX_PATH + 64];
+	swprintf(dir, MAX_PATH, L"%ls\\eski loglar", g.data_dir);
+	CreateDirectoryW(dir, NULL);
+	keep_newest(dir, L"crash-*.dmp", CRASH_DUMPS_KEEP - 1);
+	SYSTEMTIME t;
+	GetLocalTime(&t);
+	swprintf(path, MAX_PATH + 64, L"%ls\\crash-%04u-%02u-%02u_%02u%02u%02u.dmp", dir, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+	HANDLE file = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if(file == INVALID_HANDLE_VALUE)
+		return;
+	MINIDUMP_EXCEPTION_INFORMATION exception = { GetCurrentThreadId(), info, FALSE };
+	BOOL ok = write_dump(GetCurrentProcess(), GetCurrentProcessId(), file,
+		MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules, &exception, NULL, NULL);
+	CloseHandle(file);
+	if(ok)
+		CHIAKI_LOGE(&g.log, "Crash dump written: eski loglar\\crash-%04u-%02u-%02u_%02u%02u%02u.dmp", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+	else
+		DeleteFileW(path);
+}
+
 // A crash leaves no trace otherwise, and the log is the first thing to look at
 static LONG WINAPI crash_log(EXCEPTION_POINTERS *info)
 {
@@ -2850,6 +2889,7 @@ static LONG WINAPI crash_log(EXCEPTION_POINTERS *info)
 	}
 	CHIAKI_LOGE(&g.log, "Crash: code %#lx at %p (%s+%#llx, thread %lu)", info->ExceptionRecord->ExceptionCode, at, name,
 			(unsigned long long)((uintptr_t)at - (uintptr_t)module), GetCurrentThreadId());
+	crash_dump(info);
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -2978,6 +3018,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	if(!hotkeys_register(&g.settings))
 		wcscpy(g.status, L"Bir kısayol başka programda kullanılıyor, Ayarlar'dan değiştir");
 	ui_frame();
+#ifdef PSSTREAM_TEST
+	// Checks that a crash leaves its log line and dump
+	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_CRASH", NULL, 0))
+		*(volatile int *)NULL = 0;
+#endif
 	if(!g.host[0])
 		find_ps5();
 #ifdef PSSTREAM_TEST

@@ -31,7 +31,7 @@ If you play on a TV and use Discord on your PC, the usual way to get game audio 
 ## Features
 
 - **Audio-only mode.** Video isn't decoded, and the PS5 is asked for the smallest stream.
-- **Video on demand.** Turn video on when you want to stream to Discord, and pick the "PS Stream - Video" window there. Press `F11` in that window, or maximize it, for full screen. Turning video on or off reconnects, which takes about 8 seconds because the PS5 needs that long to let go of the old connection. The app opens the way you left it, so starting with video doesn't cost that wait.
+- **Video on demand.** Turn video on when you want to stream to Discord, and pick the "PS Stream - Video" window there. Press `F11` in that window, or maximize it, for full screen. In a session that started with video, turning video off only hides the window while the sound plays on, so turning it back on is instant. Turning video on after starting with sound only reconnects, which takes about 8 seconds because the PS5 needs that long to let go of the old connection. The app opens the way you left it, so starting with video doesn't cost that wait.
 - **Simple by default.** Two big buttons, an **Audio only** choice, and five quality presets from 360p at 0.5 Mbps to 1080p 60 FPS at 50 Mbps. To set resolution, frame rate, bitrate and codec yourself, use **Custom** or **Advanced settings**.
 - **Less data for the same picture.** Where your graphics card decodes H.265, every preset uses it, which also lets the picture recover from a lost frame without stopping. **Balanced** is 720p at up to 6 Mbps, as with H.264, but with a cleaner picture. **High** is 1080p 60 at 12 Mbps instead of 20 Mbps with H.264, for about the same picture. Less data over the Wi-Fi means less of it gets lost. On a PC without H.265 decoding, the presets stay H.264.
 - **Built for weak Wi-Fi.** Made for people who can't use a cable or 5 GHz. Pauses Windows' background Wi-Fi scans while connected and keeps your PC awake. The audio buffer grows to the gaps your Wi-Fi actually has, up to 0.3 s with video and 0.5 s in audio only, and shrinks again when the Wi-Fi calms down. After a stall, it catches up without a second silence. On lossy Wi-Fi it keeps resending what got lost, asks the PS5 again for a fresh picture when one is lost on the way, and reconnects by itself if the stream goes silent for 15 seconds. It tells you when the router changes its Wi-Fi channel.
@@ -67,9 +67,9 @@ You only pair once. After that, audio starts when you open the app, and you can 
 
 ![Settings page](docs/settings.png)
 
-The PS5 address and account ID stay saved until you delete them. To use another account, press **Delete** on the Pairing page, sign in again and pair. Settings, pairing data and a log are stored in `%APPDATA%\PSStream`. The log (`log.txt`) is the first place to look if something goes wrong, and **Open logs** in Settings takes you there. Older logs move to the `eski loglar` folder next to it, about a month of them, and each session ends with a `Session summary` line.
+The PS5 address and account ID stay saved until you delete them. To use another account, press **Delete** on the Pairing page, sign in again and pair. Settings, pairing data and a log are stored in `%APPDATA%\PSStream`. The log (`log.txt`) is the first place to look if something goes wrong, and **Open logs** in Settings takes you there. Older logs move to the `eski loglar` folder next to it, about a month of them, and each session ends with a `Session summary` line. If the app crashes, a crash dump goes to the same folder.
 
-For the best results on Wi-Fi, connect the PS5 to your router with a cable, or use 5 GHz. If the picture breaks up, lower the quality to **Balanced** or **Low**.
+If the picture breaks up in a 3-frame loop, the app offers **Raise quality**: a very low bitrate leaves the PS5 no room to repair a lost frame. If it breaks up because the Wi-Fi is weak, lower the quality to **Balanced** or **Low**.
 
 ## Updates
 

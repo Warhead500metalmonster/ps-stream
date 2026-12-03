@@ -1,0 +1,108 @@
+# Runs the test build of the app (cmake target ps-stream-test) through a few situations that once went
+# wrong, with no PS5: a stand-in on 127.0.0.1 answers instead. Each test gets its own data folder with a
+# fake pairing, so nothing reaches a real console or the real settings.
+# Usage: python -I scripts/app_tests.py <ps-stream-test.exe> <work folder>
+import ctypes, os, shutil, socket, subprocess, sys, threading, time
+
+exe = os.path.abspath(sys.argv[1])
+work = os.path.abspath(sys.argv[2])
+KEY = '30' * 16
+# A crash would otherwise wait on Windows' "stopped working" box. The app inherits this.
+ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
+
+
+def data_dir(name, **settings):
+    d = os.path.join(work, name)
+    shutil.rmtree(d, ignore_errors=True)
+    os.makedirs(d)
+    base = {'autostart_audio': 0, 'auto_wake': 0, 'wifi_opt': 0, 'tour_seen': 100}
+    base.update(settings)
+    lines = ['[ps5]', 'host=127.0.0.1', 'host_id=000000000000', f'regist_key={KEY}', f'morning={KEY}', '[settings]']
+    lines += [f'{k}={v}' for k, v in base.items()]
+    with open(os.path.join(d, 'config.ini'), 'w', newline='\r\n') as f:
+        f.write('\n'.join(lines) + '\n')
+    return d
+
+
+def run(d, seconds, **env):
+    full = dict(os.environ, PSSTREAM_TEST_DIR=d, **env)
+    p = subprocess.Popen([exe], env=full)
+    try:
+        p.wait(seconds)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    time.sleep(0.5)
+    with open(os.path.join(d, 'log.txt'), encoding='utf-8', errors='replace') as f:
+        return f.read()
+
+
+class FakePS5:
+    """Answers every Remote Play session request with "in use", as a PS5 busy with another app does."""
+
+    def __init__(self):
+        self.server = socket.socket()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(('127.0.0.1', 9295))
+        self.server.listen(8)
+        self.server.settimeout(0.5)
+        self.requests = 0
+        self.stop = False
+        self.thread = threading.Thread(target=self.serve, daemon=True)
+        self.thread.start()
+
+    def serve(self):
+        while not self.stop:
+            try:
+                c, _ = self.server.accept()
+            except socket.timeout:
+                continue
+            c.settimeout(2)
+            data = b''
+            try:
+                while b'\r\n\r\n' not in data:
+                    chunk = c.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+                if data:
+                    self.requests += 1
+                    c.sendall(b'HTTP/1.1 403 Forbidden\r\nRP-Application-Reason: 80108b10\r\nContent-Length: 0\r\n\r\n')
+            except OSError:
+                pass
+            c.close()
+
+    def close(self):
+        self.stop = True
+        self.thread.join()
+        self.server.close()
+
+
+def test_crash():
+    d = data_dir('crash')
+    log = run(d, 30, PSSTREAM_TEST_CRASH='1')
+    dumps = os.listdir(os.path.join(d, 'eski loglar')) if os.path.isdir(os.path.join(d, 'eski loglar')) else []
+    sizes = [os.path.getsize(os.path.join(d, 'eski loglar', n)) for n in dumps if n.endswith('.dmp')]
+    ok = 'Crash: code 0xc0000005' in log and 'Crash dump written' in log and sizes and min(sizes) > 10000
+    return ok, f'log line {"Crash dump written" in log}, dumps {sizes}'
+
+
+def test_in_use_retried():
+    # With "Auto reconnect" off, 1.3.14 gave up on the first "in use" and turned everything off
+    fake = FakePS5()
+    try:
+        d = data_dir('in-use', autostart_audio=1, reconnect=0)
+        log = run(d, 15)
+    finally:
+        fake.close()
+    tries = log.count('Connection attempt failed (Remote Play on Console is already in use)')
+    gave_up = 'not trying again' in log
+    return tries >= 4 and not gave_up, f'{fake.requests} requests, {tries} retries logged, gave up {gave_up}'
+
+
+failed = 0
+for test in (test_crash, test_in_use_retried):
+    ok, detail = test()
+    print(f'{"ok  " if ok else "FAIL"} {test.__name__}: {detail}', flush=True)
+    failed += not ok
+sys.exit(1 if failed else 0)

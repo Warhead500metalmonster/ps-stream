@@ -34,3 +34,9 @@ target_link_options(ps-stream PRIVATE -municode)
 if(PSSTREAM_TEST)
 	target_compile_definitions(ps-stream PRIVATE PSSTREAM_TEST)
 endif()
+
+# The same app with its test switches, for scripts/app_tests.py. Built only when asked for.
+add_executable(ps-stream-test WIN32 EXCLUDE_FROM_ALL src/main.c src/app.rc)
+target_compile_definitions(ps-stream-test PRIVATE PSSTREAM_TEST)
+target_link_libraries(ps-stream-test chiaki-lib PkgConfig::SDL2 PkgConfig::JSONC comctl32 shell32 ws2_32 iphlpapi wlanapi gdiplus ole32 oleaut32 gdi32 dwmapi advapi32 bcrypt d3d11 dxgi)
+target_link_options(ps-stream-test PRIVATE -municode)
