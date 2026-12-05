@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.16"
+#define APP_VERSION "1.3.17"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -113,7 +113,21 @@
 #define AUDIO_VIDEO_TARGET_MAX_MS 400
 #define AUDIO_VIDEO_BACKLOG_MAX_MS 650
 #define AUDIO_TARGET_STEP_MS 10
-#define AUDIO_TARGET_DECAY_MS 60000
+// One step down per this long without a dropout. A step a minute kept a single 625 ms gap on
+// 2026-12-05 as 400 ms of delay for 25 minutes, and the next session started with it too.
+#define AUDIO_TARGET_DECAY_MS 20000
+// Only a gap that comes again within this long grows the buffer all the way to it, as in GTA 6 where
+// they came every few seconds. A single one grows it a little; on 2026-12-05 one gap took it from 157
+// to 400 ms although the Wi-Fi stayed fine before and after.
+#define AUDIO_REPEAT_MS 120000
+#define AUDIO_SINGLE_GROW_MS 60
+// A session starts with at most this much, whatever the last one ended with
+#define AUDIO_START_MAX_MS 200
+// Sound held back in a Wi-Fi gap arrives all at once when it ends. Played in full, a 625 ms gap left
+// the sound 575 ms behind for good in game sound that never goes quiet. Shortly after a dropout, a
+// backlog this much past the buffer is cut down at once: one jump right after the gap's own silence.
+#define AUDIO_BURST_WINDOW_MS 3000
+#define AUDIO_BURST_SLACK_MS 100
 // The "Max delay" setting: a backlog past it is thrown away, and the buffer grows to two thirds of it
 #define AUDIO_BUFFER_DEFAULT_MS 400
 // The PS5 sends sound in bursts for the first seconds of a stream: across real sessions, half of the
@@ -240,6 +254,7 @@ static struct {
 	bool hevc_hw; // presets use H.265, see presets_hevc
 	int audio_target_ms;
 	DWORD audio_last_dropout, connected_at;
+	DWORD audio_dropout_at; // the last dropout, which the buffer shrinking doesn't move
 	volatile DWORD last_rx; // when the PS5 last sent sound or a picture
 	DWORD audio_rx_at; // when the last sound arrived, 0 at the start of a session
 	DWORD audio_first_at, audio_drained_at; // first sound of this session, last skipped piece
@@ -471,7 +486,10 @@ static void audio_open_now(void)
 		g.audio_refill = false;
 		if(!g.audio_target_ms)
 			g.audio_target_ms = AUDIO_TARGET_MIN_MS;
+		if(g.audio_target_ms > AUDIO_START_MAX_MS)
+			g.audio_target_ms = AUDIO_START_MAX_MS;
 		g.audio_last_dropout = GetTickCount();
+		g.audio_dropout_at = 0;
 	}
 	ReleaseSRWLockExclusive(&audio_lock);
 	if(old)
@@ -611,7 +629,9 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 	int learned = g.audio_target_ms > target_max ? target_max : g.audio_target_ms;
 	int warm = s.buffer_ms < AUDIO_WARMUP_TARGET_MS ? s.buffer_ms : AUDIO_WARMUP_TARGET_MS;
 	int target = warming && warm > learned ? warm : learned;
-	if(queued > (Uint32)(warming ? 2 * backlog_max : backlog_max) * bytes_per_ms)
+	bool burst = !warming && g.audio_dropout_at && now - g.audio_dropout_at < AUDIO_BURST_WINDOW_MS
+		&& queued > (Uint32)(target + AUDIO_BURST_SLACK_MS) * bytes_per_ms;
+	if(burst || queued > (Uint32)(warming ? 2 * backlog_max : backlog_max) * bytes_per_ms)
 	{
 		// Wi-Fi bursts pile up here, after a gap: everything held back arrives at once. Throwing the
 		// whole backlog away and refilling cost a second silence right after the gap's own. The sound
@@ -642,14 +662,17 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 		g.audio_refill = true;
 		g.audio_last_dropout = now;
 		InterlockedIncrement(&g.audio_dropouts);
+		bool again = g.audio_dropout_at && now - g.audio_dropout_at < AUDIO_REPEAT_MS;
+		g.audio_dropout_at = now;
 		if(g.audio_target_ms < target_max)
 		{
-			// Straight to the gap that just ran it dry, instead of one small step per dropout
+			// Straight to a gap that keeps coming, instead of one small step per dropout
 			int grown = g.audio_target_ms + AUDIO_TARGET_STEP_MS;
+			int reach = again ? (int)gap : g.audio_target_ms + AUDIO_SINGLE_GROW_MS;
 			if(gap > grown)
-				grown = (int)gap;
+				grown = (int)gap < reach ? (int)gap : reach;
 			g.audio_target_ms = grown < target_max ? grown : target_max;
-			CHIAKI_LOGI(&g.log, "Audio dropout after a %ld ms gap, buffer now %d ms", (long)gap, g.audio_target_ms);
+			CHIAKI_LOGI(&g.log, "Audio dropout after a %ld ms gap, buffer now %d ms%s", (long)gap, g.audio_target_ms, again ? "" : " (first in 2 minutes)");
 		}
 	}
 	else if(now - g.audio_last_dropout > AUDIO_TARGET_DECAY_MS && g.audio_target_ms > AUDIO_TARGET_MIN_MS)
@@ -3142,9 +3165,12 @@ static void config_load(void)
 		config_set_int("buffer_v", 1);
 	}
 	// Starting at the smallest buffer meant crackling for the first seconds of every session until it
-	// grew back. One step under what the last session needed lets it shrink again if the link got better.
+	// grew back. One step under what the last session needed lets it shrink again if the link got better,
+	// and no more than AUDIO_START_MAX_MS, so one bad moment last time doesn't delay the sound from the start.
 	int learned = config_int("audio_target", 0, AUDIO_TARGET_MIN_MS, AUDIO_ONLY_TARGET_MAX_MS);
 	g.audio_target_ms = learned - AUDIO_TARGET_STEP_MS > AUDIO_TARGET_MIN_MS ? learned - AUDIO_TARGET_STEP_MS : AUDIO_TARGET_MIN_MS;
+	if(g.audio_target_ms > AUDIO_START_MAX_MS)
+		g.audio_target_ms = AUDIO_START_MAX_MS;
 	s->loss_pct = config_int("loss_pct", 5, 1, 20);
 	s->reconnect = config_int("reconnect", 1, 0, 1);
 	s->no_controller = config_int("no_controller", 1, 0, 1);

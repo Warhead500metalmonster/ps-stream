@@ -2783,7 +2783,8 @@ static DWORD WINAPI demo_main(void *arg)
 // Sound as Wi-Fi delivers it, fed through the real audio path to the real sound device. Game sound
 // is a steady tone, so nothing counts as quiet. Gaps are either held back and then sent at once, as
 // weak Wi-Fi does, or lost for good. Patterns: GTA (2026-11-19 video sessions, every 3 s), START
-// (the audio only start of 2026-11-24 12:02: 171, 157 and 531 ms in the first 7 s) and LOSS.
+// (the audio only start of 2026-11-24 12:02: 171, 157 and 531 ms in the first 7 s), LOSS, and SPIKE
+// (2026-12-05 19:38: a single 625 ms gap on Wi-Fi that was fine before and after).
 static DWORD WINAPI audio_gap_test_main(void *arg)
 {
 	(void)arg;
@@ -2799,12 +2800,14 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 	int queued_n = 0, silent_ms = 0, longest_silence = 0, silence = 0;
 	DWORD start = GetTickCount(), next = start;
 	int piece = 0, held = 0, wave = 0;
-	bool start_pattern = strcmp(pattern, "START") == 0, loss = strcmp(pattern, "LOSS") == 0;
+	bool start_pattern = strcmp(pattern, "START") == 0, loss = strcmp(pattern, "LOSS") == 0, spike = strcmp(pattern, "SPIKE") == 0;
 	int seconds = start_pattern ? 20 : 45;
 	while(GetTickCount() - start < (DWORD)seconds * 1000 && !g.quit)
 	{
 		bool gap;
-		if(start_pattern)
+		if(spike)
+			gap = piece >= 500 && piece < 563;
+		else if(start_pattern)
 			gap = (piece >= 140 && piece < 157) || (piece >= 440 && piece < 456) || (piece >= 640 && piece < 693);
 		else
 			gap = piece % 300 >= 300 - gta[(piece / 300) % 5] / 10;
