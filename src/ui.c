@@ -1896,7 +1896,16 @@ static void connection_watch(void)
 	bool loop_now = g.want_video && gaps3 >= LOOP_GAPS3 && gaps3 * 2 >= gaps && loop_settings.kbps < LOOP_RAISE_BELOW_KBPS
 		&& preset_at(PRESET_DEFAULT)->kbps > loop_settings.kbps;
 	if(gaps3 >= LOOP_GAPS3)
-		CHIAKI_LOGI(&g.log, "Frame loss loop: 3 frames missing %u times of %u in the last %d s at %d kbps", gaps3, gaps, WEAK_WINDOW_MS / 1000, loop_settings.kbps);
+	{
+		// Most gaps being exactly 3 is the loop, not Wi-Fi loss, and the PS5 skips those frames itself: none
+		// of the packets were lost on 2026-12-05. Restarting the app ended it, so ask for the fresh picture
+		// a new connection starts with. The stream's own thread sends it.
+		bool fresh = g.want_video && gaps3 * 2 >= gaps;
+		CHIAKI_LOGI(&g.log, "Frame loss loop: 3 frames missing %u times of %u in the last %d s at %d kbps%s", gaps3, gaps,
+				WEAK_WINDOW_MS / 1000, loop_settings.kbps, fresh ? ", asking the PS5 for a fresh picture" : "");
+		if(fresh)
+			g.session.stream_connection.idr_wanted = 1;
+	}
 	ui.loss_peak = 0;
 	ui.weak_lost = g.video_lost_total;
 	ui.weak_drops = g.audio_dropouts;
@@ -2893,6 +2902,22 @@ static LONG WINAPI crash_log(EXCEPTION_POINTERS *info)
 	return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#ifdef PSSTREAM_TEST
+static DWORD WINAPI test_drop_main(void *arg)
+{
+	(void)arg;
+	Sleep(3000);
+	// While a session runs, as only a running one can drop
+	while(!g.session_live)
+		Sleep(1);
+	g.connected = 1;
+	g.quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_DISCONNECTED;
+	g.ended = 1;
+	SetEvent(g.wake);
+	return 0;
+}
+#endif
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 {
 	(void)prev;
@@ -3022,6 +3047,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	// Checks that a crash leaves its log line and dump
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_CRASH", NULL, 0))
 		*(volatile int *)NULL = 0;
+	// A connection that drops mid-game, as when the router moves its Wi-Fi channel
+	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_DROP", NULL, 0))
+		CloseHandle(CreateThread(NULL, 0, test_drop_main, NULL, 0, NULL));
 #endif
 	if(!g.host[0])
 		find_ps5();

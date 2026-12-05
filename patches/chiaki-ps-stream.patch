@@ -111,16 +111,19 @@ index e90ecea..10876cf 100644
  
  	ChiakiTarget target;
 diff --git a/lib/include/chiaki/streamconnection.h b/lib/include/chiaki/streamconnection.h
-index 56ec7b6..cc3becf 100644
+index 56ec7b6..01dc63c 100644
 --- a/lib/include/chiaki/streamconnection.h
 +++ b/lib/include/chiaki/streamconnection.h
-@@ -41,6 +41,9 @@ typedef struct chiaki_stream_connection_t
+@@ -41,6 +41,12 @@ typedef struct chiaki_stream_connection_t
  	ChiakiPacketStats packet_stats;
  	ChiakiAudioReceiver *audio_receiver;
  	ChiakiVideoReceiver *video_receiver;
 +	// Times frames went missing this session, and of those times exactly 3 did: the loop seen at low
 +	// bitrates. Kept here rather than in the video receiver, which is freed when the stream ends.
 +	volatile uint32_t frame_gaps, frame_gaps3;
++	// Set by the app to ask for a fresh picture. The video receiver sends it from the stream's own
++	// thread, as sending from another thread while the stream starts or ends can crash.
++	volatile int idr_wanted;
  	ChiakiAudioReceiver *haptics_receiver;
  	double packet_loss_max;
  	uint8_t motion_counter[4];
@@ -796,7 +799,7 @@ index 41c6bbf..9508442 100644
  	return CHIAKI_ERR_SUCCESS;
  
 diff --git a/lib/src/streamconnection.c b/lib/src/streamconnection.c
-index afa1a60..ea06273 100644
+index afa1a60..553b4be 100644
 --- a/lib/src/streamconnection.c
 +++ b/lib/src/streamconnection.c
 @@ -31,8 +31,11 @@
@@ -811,16 +814,17 @@ index afa1a60..ea06273 100644
  
  
  typedef enum {
-@@ -91,6 +94,8 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnecti
+@@ -91,6 +94,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_init(ChiakiStreamConnecti
  		goto error_state_cond;
  
  	stream_connection->video_receiver = NULL;
 +	stream_connection->frame_gaps = 0;
 +	stream_connection->frame_gaps3 = 0;
++	stream_connection->idr_wanted = 0;
  	stream_connection->audio_receiver = NULL;
  	stream_connection->haptics_receiver = NULL;
  
-@@ -139,7 +144,8 @@ CHIAKI_EXPORT void chiaki_stream_connection_fini(ChiakiStreamConnection *stream_
+@@ -139,7 +145,8 @@ CHIAKI_EXPORT void chiaki_stream_connection_fini(ChiakiStreamConnection *stream_
  static bool state_finished_cond_check(void *user)
  {
  	ChiakiStreamConnection *stream_connection = user;
@@ -830,7 +834,7 @@ index afa1a60..ea06273 100644
  }
  
  CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnection *stream_connection, chiaki_socket_t *socket)
-@@ -226,12 +232,15 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -226,12 +233,15 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
  		goto close_takion;
  	}
  
@@ -848,7 +852,7 @@ index afa1a60..ea06273 100644
  		goto err_congestion_control;
  	}
  
-@@ -289,15 +298,18 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -289,15 +299,18 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
  
  	err = chiaki_mutex_lock(&stream_connection->feedback_sender_mutex);
  	assert(err == CHIAKI_ERR_SUCCESS);
@@ -874,7 +878,7 @@ index afa1a60..ea06273 100644
  	chiaki_mutex_unlock(&stream_connection->feedback_sender_mutex);
  
  	stream_connection->state = STATE_IDLE;
-@@ -326,8 +338,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -326,8 +339,11 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
  
  	err = chiaki_mutex_lock(&stream_connection->feedback_sender_mutex);
  	assert(err == CHIAKI_ERR_SUCCESS);
@@ -888,7 +892,7 @@ index afa1a60..ea06273 100644
  	chiaki_mutex_unlock(&stream_connection->feedback_sender_mutex);
  
  	err = CHIAKI_ERR_SUCCESS;
-@@ -339,7 +354,21 @@ disconnect:
+@@ -339,7 +355,21 @@ disconnect:
  		free(stream_connection->streaminfo_early_buf);
  		stream_connection->streaminfo_early_buf = NULL;
  	}
@@ -911,7 +915,7 @@ index afa1a60..ea06273 100644
  
  	if(stream_connection->should_stop)
  	{
-@@ -959,7 +988,9 @@ static void stream_connection_takion_data_expect_streaminfo(ChiakiStreamConnecti
+@@ -959,7 +989,9 @@ static void stream_connection_takion_data_expect_streaminfo(ChiakiStreamConnecti
  
  	stream_connection_send_streaminfo_ack(stream_connection);
  	
@@ -1292,7 +1296,7 @@ index 5cee13c..106d00b 100644
  			chiaki_takion_send_raw(send_buffer->takion, packet->buf, packet->buf_size);
  			packet->tries++;
 diff --git a/lib/src/videoreceiver.c b/lib/src/videoreceiver.c
-index ed3cc76..b18ce15 100644
+index ed3cc76..60f2117 100644
 --- a/lib/src/videoreceiver.c
 +++ b/lib/src/videoreceiver.c
 @@ -3,16 +3,44 @@
@@ -1380,7 +1384,7 @@ index ed3cc76..b18ce15 100644
  	chiaki_mutex_init(&video_receiver->frames_lost_mutex, false);
  }
  
-@@ -162,7 +207,11 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
+@@ -162,11 +207,26 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
  			&& !(frame_index == 1 && video_receiver->frame_index_cur < 0)) // ok for frame 1
  		{
  			CHIAKI_LOGW(video_receiver->log, "Detected missing or corrupt frame(s) from %d to %d", next_frame_expected, (int)frame_index);
@@ -1393,7 +1397,22 @@ index ed3cc76..b18ce15 100644
  			if(err != CHIAKI_ERR_SUCCESS)
  				CHIAKI_LOGW(video_receiver->log, "Error sending corrupt frame.");
  		}
-@@ -188,6 +237,34 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
+ 
++		ChiakiStreamConnection *stream_connection = &video_receiver->session->stream_connection;
++		if(stream_connection->idr_wanted)
++		{
++			stream_connection->idr_wanted = 0;
++			if(stream_connection_send_idr_request(stream_connection) == CHIAKI_ERR_SUCCESS)
++			{
++				video_receiver->idr_requested_ms = chiaki_time_now_monotonic_ms();
++				CHIAKI_LOGI(video_receiver->log, "Frame loss loop, asking for a fresh picture");
++			}
++		}
++
+ 		video_receiver->frame_index_cur = frame_index;
+ 		err = chiaki_frame_processor_alloc_frame(&video_receiver->frame_processor, packet);
+ 		if(err != CHIAKI_ERR_SUCCESS)
+@@ -188,6 +248,34 @@ CHIAKI_EXPORT void chiaki_video_receiver_av_packet(ChiakiVideoReceiver *video_re
  	}
  }
  
@@ -1428,7 +1447,7 @@ index ed3cc76..b18ce15 100644
  static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *video_receiver)
  {
  	uint8_t *frame;
-@@ -200,7 +277,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+@@ -200,7 +288,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
  		if (flush_result == CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED)
  		{
  			ChiakiSeqNum16 next_frame_expected = (ChiakiSeqNum16)(video_receiver->frame_index_prev_complete + 1);
@@ -1437,7 +1456,7 @@ index ed3cc76..b18ce15 100644
  			if(video_receiver->session->connect_info.enable_idr_on_fec_failure)
  			{
  				bool waiting_for_idr = chiaki_video_receiver_get_waiting_for_idr(video_receiver);
-@@ -211,6 +288,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+@@ -211,6 +299,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
  					idr_request_sent = err == CHIAKI_ERR_SUCCESS;
  					if(err == CHIAKI_ERR_SUCCESS)
  					{
@@ -1445,7 +1464,7 @@ index ed3cc76..b18ce15 100644
  						chiaki_video_receiver_set_waiting_for_idr(video_receiver, true);
  						CHIAKI_LOGI(video_receiver->log, "FEC failed, waiting for IDR frame");
  					}
-@@ -222,6 +300,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+@@ -222,6 +311,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
  				else
  				{
  					CHIAKI_LOGW(video_receiver->log, "Video FEC failure, already waiting for requested IDR");
@@ -1453,7 +1472,7 @@ index ed3cc76..b18ce15 100644
  				}
  				ChiakiEvent event = { 0 };
  				event.type = CHIAKI_EVENT_VIDEO_FEC_FAILURE;
-@@ -229,7 +308,15 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+@@ -229,7 +319,15 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
  				event.video_fec_failure.idr_request_sent = idr_request_sent;
  				chiaki_session_send_event(video_receiver->session, &event);
  			}
@@ -1470,7 +1489,7 @@ index ed3cc76..b18ce15 100644
  		chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
  		video_receiver->frames_lost += lost;
  		video_receiver->frames_lost_total += lost;
-@@ -242,6 +329,11 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+@@ -242,6 +340,11 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
  
  	bool succ = flush_result != CHIAKI_FRAME_PROCESSOR_FLUSH_RESULT_FEC_FAILED;
  	bool recovered = false;
@@ -1482,7 +1501,7 @@ index ed3cc76..b18ce15 100644
  
  	ChiakiBitstreamSlice slice;
  	if(chiaki_bitstream_slice(&video_receiver->bitstream, frame, frame_size, &slice))
-@@ -250,20 +342,29 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+@@ -250,20 +353,29 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
  		{
  			if(slice.slice_type == CHIAKI_BITSTREAM_SLICE_I)
  			{
@@ -1512,7 +1531,7 @@ index ed3cc76..b18ce15 100644
  			if(slice.reference_frame != 0xff && !have_ref_frame(video_receiver, ref_frame_index))
  			{
  				for(unsigned i=slice.reference_frame+1; i<16; i++)
-@@ -279,8 +380,10 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+@@ -279,8 +391,10 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
  						break;
  					}
  				}
@@ -1523,7 +1542,7 @@ index ed3cc76..b18ce15 100644
  					succ = false;
  					chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
  					video_receiver->frames_lost++;
-@@ -292,9 +395,27 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+@@ -292,9 +406,27 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
  		}
  	}
  
@@ -1552,7 +1571,7 @@ index ed3cc76..b18ce15 100644
  		chiaki_mutex_lock(&video_receiver->frames_lost_mutex);
  		video_receiver->frames_lost = 0;
  		chiaki_mutex_unlock(&video_receiver->frames_lost_mutex);
-@@ -305,7 +426,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
+@@ -305,7 +437,7 @@ static ChiakiErrorCode chiaki_video_receiver_flush_frame(ChiakiVideoReceiver *vi
  		}
  		else
  		{

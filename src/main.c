@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.15"
+#define APP_VERSION "1.3.16"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -141,6 +141,10 @@
 // After "Server shutting down" the PS5's Remote Play server stays up a few more seconds. Trying
 // then got "in use" or hung for up to 51 s; when the PS5 stayed on it took 12 s or more anyway.
 #define RETRY_AFTER_SHUTDOWN_MS 6000
+// With "Auto reconnect" off a dropped connection is still tried again for this long. On 2026-12-05 the
+// router moved its Wi-Fi channel mid-game, the PS5 hung up, and the user had to start it again by hand.
+// A PS5 that was turned off isn't brought back.
+#define DROP_RETRY_MS 60000
 
 #define PSN_CLIENT_ID "ba495a24-818c-472b-b12d-ff231c1b5745"
 #define PSN_CLIENT_ID_W L"ba495a24-818c-472b-b12d-ff231c1b5745"
@@ -2665,6 +2669,7 @@ static DWORD WINAPI worker_main(void *arg)
 	int fails = 0;
 	Settings run = { 0 };
 	DWORD retry_at = 0, trying_since = 0, wake_at = 0;
+	DWORD dropped_at = 0; // a connection dropped with "Auto reconnect" off, and is being tried again
 	int probes = 0, wake_tries = 0;
 	bool may_wake = true, id_checked = false;
 	CloseHandle(CreateThread(NULL, 0, network_watch_main, NULL, 0, NULL));
@@ -2708,6 +2713,7 @@ static DWORD WINAPI worker_main(void *arg)
 		{
 			fails = 0;
 			trying_since = 0;
+			dropped_at = 0;
 			probes = 0;
 			wake_tries = 0;
 			g.ps5_standby = 0;
@@ -2775,13 +2781,21 @@ static DWORD WINAPI worker_main(void *arg)
 					// is always retried: with the setting off, the PS5's "in use" for a few seconds after
 					// the previous connection turned everything off, and from 2026-11-27 to 12-03 the user
 					// clicked again and restarted the app over and over instead.
-					if(g.fatal || quit_reason_is_final(reason) || (!s.reconnect && was_connected))
+					if(!s.reconnect && was_connected && reason != CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN)
+					{
+						dropped_at = GetTickCount();
+						CHIAKI_LOGI(&g.log, "Connection dropped (%s), trying again for %d s although auto reconnect is off",
+							chiaki_quit_reason_string(reason), DROP_RETRY_MS / 1000);
+					}
+					bool give_up = !s.reconnect && (was_connected ? !dropped_at : dropped_at && GetTickCount() - dropped_at > DROP_RETRY_MS);
+					if(g.fatal || quit_reason_is_final(reason) || give_up)
 					{
 						CHIAKI_LOGI(&g.log, "Connection ended (%s), not trying again: %s", chiaki_quit_reason_string(reason),
 							g.fatal ? "needs the user" : quit_reason_is_final(reason) ? "can't work" : "auto reconnect is off");
 						if(!g.fatal)
 							set_status(quit_reason_is_final(reason) ? quit_reason_text(reason) : L"Bağlantı koptu");
 						g.fatal = 0;
+						dropped_at = 0;
 						// Keep the reason on screen instead of replacing it with "off"
 						hold_status = true;
 						g.want_audio = 0;
@@ -2810,6 +2824,10 @@ static DWORD WINAPI worker_main(void *arg)
 						text = GetTickCount() - trying_since < IN_USE_QUIET_MS ? L"PS5'e bağlanılıyor..."
 							// Longer than our own leftover connection lasts: Chiaki or PS Remote Play has it
 							: L"PS5 başka bir uygulamada açık (Chiaki, PS Remote Play?). Onu kapatınca bağlanacağım";
+					if(dropped_at && reason != CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE)
+						text = L"Bağlantı koptu, tekrar bağlanıyor...";
+					else if(dropped_at)
+						text = L"PS5'e bağlanılıyor...";
 					set_status(text);
 					CHIAKI_LOGI(&g.log, "Connection attempt failed (%s), %d in a row, next in %d ms", chiaki_quit_reason_string(reason), fails, delay);
 				}
@@ -2833,6 +2851,7 @@ static DWORD WINAPI worker_main(void *arg)
 			safe = false;
 			fails = 0;
 			trying_since = 0;
+			dropped_at = 0;
 			probes = 0;
 			wake_tries = 0;
 			may_wake = true;

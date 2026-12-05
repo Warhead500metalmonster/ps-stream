@@ -197,6 +197,7 @@ static const wchar_t *const english[][2] = {
 	{ L"PS5 bağlantıyı reddetti, tekrar deneniyor...", L"Your PS5 refused the connection. Trying again..." },
 	{ L"Bağlantı yok, tekrar deneniyor...", L"No connection. Trying again..." },
 	{ L"Bağlantı koptu", L"Connection lost" },
+	{ L"Bağlantı koptu, tekrar bağlanıyor...", L"Connection lost, connecting again..." },
 	{ L"Yeni ayarlarla yeniden bağlanıyor...", L"Reconnecting with new settings..." },
 	{ L"Kapalı. Başlamak için Ses veya Görüntü'ye bas", L"Off. Press Audio or Video to start" },
 	{ L"Önce Eşleştirme sayfasından PS5'i bağla", L"Link your PS5 on the Pairing page first" },

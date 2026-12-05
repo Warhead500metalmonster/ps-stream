@@ -100,8 +100,28 @@ def test_in_use_retried():
     return tries >= 4 and not gave_up, f'{fake.requests} requests, {tries} retries logged, gave up {gave_up}'
 
 
+def test_drop_retried():
+    # With "Auto reconnect" off, 1.3.15 stopped at once when a connection dropped mid-game
+    fake = FakePS5()
+    try:
+        d = data_dir('drop', autostart_audio=1, reconnect=0)
+        log = run(d, 80, PSSTREAM_TEST_DROP='1')
+    finally:
+        fake.close()
+    dropped = 'trying again for 60 s although auto reconnect is off' in log
+    lines = log.splitlines()
+    at = [i for i, l in enumerate(lines) if 'trying again for 60 s' in l]
+    after = lines[at[0]:] if at else []
+    tries = sum('Connection attempt failed' in l for l in after)
+    gave_up = [l for l in after if 'not trying again' in l]
+    stamp = lambda l: int(l[0:2]) * 3600 + int(l[3:5]) * 60 + int(l[6:8])
+    waited = stamp(gave_up[0]) - stamp(after[0]) if gave_up else 0
+    ok = dropped and tries >= 10 and gave_up and 55 <= waited <= 80
+    return ok, f'drop logged {dropped}, {tries} retries, gave up after {waited} s'
+
+
 failed = 0
-for test in (test_crash, test_in_use_retried):
+for test in (test_crash, test_in_use_retried, test_drop_retried):
     ok, detail = test()
     print(f'{"ok  " if ok else "FAIL"} {test.__name__}: {detail}', flush=True)
     failed += not ok
