@@ -2919,6 +2919,24 @@ static DWORD WINAPI test_drop_main(void *arg)
 	SetEvent(g.wake);
 	return 0;
 }
+
+// Video hidden on a connection with video, then the sound breaks up three times
+static DWORD WINAPI test_hide_drops_main(void *arg)
+{
+	(void)arg;
+	Sleep(2000);
+	while(!g.session_live || !g.want_video)
+		Sleep(1);
+	g.last_rx = GetTickCount();
+	g.connected = 1;
+	g.want_video = 0;
+	SetEvent(g.wake);
+	Sleep(1500);
+	g.last_rx = GetTickCount();
+	InterlockedAdd(&g.audio_dropouts, 3);
+	SetEvent(g.wake);
+	return 0;
+}
 #endif
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
@@ -3053,6 +3071,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	// A connection that drops mid-game, as when the router moves its Wi-Fi channel
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_DROP", NULL, 0))
 		CloseHandle(CreateThread(NULL, 0, test_drop_main, NULL, 0, NULL));
+	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_HIDE_DROPS", NULL, 0))
+		CloseHandle(CreateThread(NULL, 0, test_hide_drops_main, NULL, 0, NULL));
 #endif
 	if(!g.host[0])
 		find_ps5();

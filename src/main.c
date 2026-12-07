@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.17"
+#define APP_VERSION "1.3.18"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -159,6 +159,12 @@
 // router moved its Wi-Fi channel mid-game, the PS5 hung up, and the user had to start it again by hand.
 // A PS5 that was turned off isn't brought back.
 #define DROP_RETRY_MS 60000
+// Hiding the video keeps its connection, but the PS5 still sends the full picture. On 2026-12-07 the
+// user hid it 6 s after connecting at 720p and the sound broke up and fell a second behind on Wi-Fi
+// that carries sound-only at 2 Mbps fine. This many dropouts within a minute of hidden video
+// connect again with sound only.
+#define HIDDEN_LIGHTEN_DROPS 3
+#define HIDDEN_LIGHTEN_WINDOW_MS 60000
 
 #define PSN_CLIENT_ID "ba495a24-818c-472b-b12d-ff231c1b5745"
 #define PSN_CLIENT_ID_W L"ba495a24-818c-472b-b12d-ff231c1b5745"
@@ -2693,6 +2699,8 @@ static DWORD WINAPI worker_main(void *arg)
 	Settings run = { 0 };
 	DWORD retry_at = 0, trying_since = 0, wake_at = 0;
 	DWORD dropped_at = 0; // a connection dropped with "Auto reconnect" off, and is being tried again
+	DWORD hidden_base_at = 0; // video hidden on a connection with video: dropouts counted from here
+	LONG hidden_base_drops = 0;
 	int probes = 0, wake_tries = 0;
 	bool may_wake = true, id_checked = false;
 	CloseHandle(CreateThread(NULL, 0, network_watch_main, NULL, 0, NULL));
@@ -2774,6 +2782,21 @@ static DWORD WINAPI worker_main(void *arg)
 			}
 			bool ended = InterlockedExchange(&g.ended, 0) != 0;
 			bool changed = stream_changed(&s, &run, run_video);
+			bool lighten = false;
+			if(running && run_video && !video_shown && hidden_base_at && g.connected && !ended && want_any && !want_video)
+			{
+				if(g.audio_dropouts - hidden_base_drops >= HIDDEN_LIGHTEN_DROPS)
+				{
+					lighten = true;
+					CHIAKI_LOGI(&g.log, "Video hidden and the sound broke up %ld times, connecting again with sound only",
+						(long)(g.audio_dropouts - hidden_base_drops));
+				}
+				else if(GetTickCount() - hidden_base_at > HIDDEN_LIGHTEN_WINDOW_MS)
+				{
+					hidden_base_at = GetTickCount();
+					hidden_base_drops = g.audio_dropouts;
+				}
+			}
 			// Turning video off keeps a connection that has video: its window only hides and the sound
 			// goes on, so turning it back on is instant. Reconnecting took 7 to 21 s each way in the
 			// user's sessions, as the PS5 says "in use" for a while after the last connection.
@@ -2781,11 +2804,14 @@ static DWORD WINAPI worker_main(void *arg)
 			{
 				video_shown = want_video;
 				CHIAKI_LOGI(&g.log, "Video %s, the connection stays", want_video ? "shown again" : "hidden");
+				hidden_base_at = want_video ? 0 : GetTickCount();
+				hidden_base_drops = g.audio_dropouts;
 				if(g.connected)
 					set_status(want_video ? L"Bağlandı. Görüntü açık" : L"Bağlandı. Ses açık, görüntü gizli (açınca anında gelir)");
 			}
-			if(ended || !want_any || (want_video && !run_video) || changed)
+			if(ended || !want_any || (want_video && !run_video) || changed || lighten)
 			{
+				hidden_base_at = 0;
 				bool was_connected = g.connected != 0;
 				ChiakiQuitReason reason = g.quit_reason;
 				session_stop(run_video);
@@ -2857,7 +2883,9 @@ static DWORD WINAPI worker_main(void *arg)
 				else
 				{
 					retry_at = GetTickCount() + RECONNECT_MS;
-					if(want_any)
+					if(lighten)
+						set_status(L"Ses kesiliyordu, sadece sesle yeniden bağlanıyor...");
+					else if(want_any)
 						set_status(L"Yeni ayarlarla yeniden bağlanıyor...");
 				}
 			}

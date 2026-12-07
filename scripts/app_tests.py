@@ -40,7 +40,9 @@ def run(d, seconds, **env):
 class FakePS5:
     """Answers every Remote Play session request with "in use", as a PS5 busy with another app does."""
 
-    def __init__(self):
+    def __init__(self, hang=False):
+        self.hang = hang  # take the session request and never answer, so the attempt runs for seconds
+        self.held = []
         self.server = socket.socket()
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.server.bind(('127.0.0.1', 9295))
@@ -67,6 +69,9 @@ class FakePS5:
                     data += chunk
                 if data:
                     self.requests += 1
+                    if self.hang:
+                        self.held.append(c)
+                        continue
                     c.sendall(b'HTTP/1.1 403 Forbidden\r\nRP-Application-Reason: 80108b10\r\nContent-Length: 0\r\n\r\n')
             except OSError:
                 pass
@@ -75,6 +80,8 @@ class FakePS5:
     def close(self):
         self.stop = True
         self.thread.join()
+        for c in self.held:
+            c.close()
         self.server.close()
 
 
@@ -120,8 +127,24 @@ def test_drop_retried():
     return ok, f'drop logged {dropped}, {tries} retries, gave up after {waited} s'
 
 
+def test_hidden_video_lightened():
+    # 1.3.17 kept a hidden 720p connection although the sound broke up and fell a second behind
+    fake = FakePS5(hang=True)
+    try:
+        d = data_dir('hide', autostart_audio=1, autostart_video=1)
+        log = run(d, 15, PSSTREAM_TEST_HIDE_DROPS='1')
+    finally:
+        fake.close()
+    lines = log.splitlines()
+    at = [i for i, l in enumerate(lines) if 'connecting again with sound only' in l]
+    hidden = 'Video hidden, the connection stays' in log
+    after = lines[at[0]:] if at else []
+    light = any('Session started' in l and 'video off' in l for l in after)
+    return bool(at) and hidden and light, f'hidden {hidden}, lightened {bool(at)}, sound-only start after {light}'
+
+
 failed = 0
-for test in (test_crash, test_in_use_retried, test_drop_retried):
+for test in (test_crash, test_in_use_retried, test_drop_retried, test_hidden_video_lightened):
     ok, detail = test()
     print(f'{"ok  " if ok else "FAIL"} {test.__name__}: {detail}', flush=True)
     failed += not ok
