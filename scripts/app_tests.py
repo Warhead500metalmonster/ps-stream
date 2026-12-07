@@ -40,8 +40,10 @@ def run(d, seconds, **env):
 class FakePS5:
     """Answers every Remote Play session request with "in use", as a PS5 busy with another app does."""
 
-    def __init__(self, hang=False):
-        self.hang = hang  # take the session request and never answer, so the attempt runs for seconds
+    def __init__(self, hang=0):
+        # Take this many session requests and never answer them, so those attempts run for seconds and a
+        # test hook can act on a live session without racing the "in use" answer
+        self.hang = hang
         self.held = []
         self.server = socket.socket()
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -69,7 +71,7 @@ class FakePS5:
                     data += chunk
                 if data:
                     self.requests += 1
-                    if self.hang:
+                    if self.requests <= self.hang:
                         self.held.append(c)
                         continue
                     c.sendall(b'HTTP/1.1 403 Forbidden\r\nRP-Application-Reason: 80108b10\r\nContent-Length: 0\r\n\r\n')
@@ -109,7 +111,7 @@ def test_in_use_retried():
 
 def test_drop_retried():
     # With "Auto reconnect" off, 1.3.15 stopped at once when a connection dropped mid-game
-    fake = FakePS5()
+    fake = FakePS5(hang=1)
     try:
         d = data_dir('drop', autostart_audio=1, reconnect=0)
         log = run(d, 80, PSSTREAM_TEST_DROP='1')
@@ -129,7 +131,7 @@ def test_drop_retried():
 
 def test_hidden_video_lightened():
     # 1.3.17 kept a hidden 720p connection although the sound broke up and fell a second behind
-    fake = FakePS5(hang=True)
+    fake = FakePS5(hang=1000)
     try:
         d = data_dir('hide', autostart_audio=1, autostart_video=1)
         log = run(d, 15, PSSTREAM_TEST_HIDE_DROPS='1')
