@@ -40,10 +40,12 @@ def run(d, seconds, **env):
 class FakePS5:
     """Answers every Remote Play session request with "in use", as a PS5 busy with another app does."""
 
-    def __init__(self, hang=0):
+    def __init__(self, hang=0, script=None):
         # Take this many session requests and never answer them, so those attempts run for seconds and a
         # test hook can act on a live session without racing the "in use" answer
         self.hang = hang
+        # Or one answer per request, 'hang' or 'in use', and "in use" after the list runs out
+        self.script = script or []
         self.held = []
         self.server = socket.socket()
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -71,7 +73,8 @@ class FakePS5:
                     data += chunk
                 if data:
                     self.requests += 1
-                    if self.requests <= self.hang:
+                    step = self.script[self.requests - 1] if self.requests <= len(self.script) else ''
+                    if self.requests <= self.hang or step == 'hang':
                         self.held.append(c)
                         continue
                     c.sendall(b'HTTP/1.1 403 Forbidden\r\nRP-Application-Reason: 80108b10\r\nContent-Length: 0\r\n\r\n')
@@ -145,8 +148,36 @@ def test_hidden_video_lightened():
     return bool(at) and hidden and light, f'hidden {hidden}, lightened {bool(at)}, sound-only start after {light}'
 
 
+def test_loop_restarted():
+    # A frame loss loop that stays although fresh pictures were asked for gets a new connection
+    fake = FakePS5(hang=1000)
+    try:
+        d = data_dir('loop', autostart_audio=1, autostart_video=1)
+        log = run(d, 15, PSSTREAM_TEST_LOOP_RESTART='1')
+    finally:
+        fake.close()
+    lines = log.splitlines()
+    loops = sum('Frame loss loop: 3 frames missing' in l and 'fresh picture' in l for l in lines)
+    at = [i for i, l in enumerate(lines) if 'although fresh pictures were asked for, connecting again' in l]
+    again = any('Session started' in l and 'video on' in l for l in lines[at[0]:]) if at else False
+    return loops >= 3 and len(at) == 1 and again, f'{loops} loop windows, restarts {len(at)}, new video connection after {again}'
+
+
+def test_no_answer_retried_fast():
+    # A request with no answer between "in use" answers is the PS5 letting go too, and is asked again in 1 s
+    fake = FakePS5(script=['in use', 'hang'])
+    try:
+        d = data_dir('no-answer', autostart_audio=1)
+        log = run(d, 15)
+    finally:
+        fake.close()
+    fast = 'Connection attempt failed (Unknown Session Request Error), 2 in a row, next in 1000 ms' in log
+    return fast, f'{fake.requests} requests, quick retry after no answer {fast}'
+
+
 failed = 0
-for test in (test_crash, test_in_use_retried, test_drop_retried, test_hidden_video_lightened):
+for test in (test_crash, test_in_use_retried, test_drop_retried, test_hidden_video_lightened, test_loop_restarted,
+             test_no_answer_retried_fast):
     ok, detail = test()
     print(f'{"ok  " if ok else "FAIL"} {test.__name__}: {detail}', flush=True)
     failed += not ok

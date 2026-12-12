@@ -69,7 +69,7 @@ You only pair once. After that, audio starts when you open the app, and you can 
 
 The PS5 address and account ID stay saved until you delete them. To use another account, press **Delete** on the Pairing page, sign in again and pair. Settings, pairing data and a log are stored in `%APPDATA%\PSStream`. The log (`log.txt`) is the first place to look if something goes wrong, and **Open logs** in Settings takes you there. Older logs move to the `eski loglar` folder next to it, about a month of them, and each session ends with a `Session summary` line. If the app crashes, a crash dump goes to the same folder.
 
-If the picture breaks up in a 3-frame loop, the app offers **Raise quality**: a very low bitrate leaves the PS5 no room to repair a lost frame. If it breaks up because the Wi-Fi is weak, lower the quality to **Balanced** or **Low**.
+If the picture breaks up in a 3-frame loop, the app asks the PS5 for a fresh picture, and if the loop is still there after a minute and a half, it connects again, which ends it. At a very low bitrate it also offers **Raise quality**, because that leaves the PS5 no room to repair a lost frame. If it breaks up because the Wi-Fi is weak, lower the quality to **Balanced** or **Low**.
 
 ## Updates
 

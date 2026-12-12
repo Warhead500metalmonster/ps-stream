@@ -200,6 +200,7 @@ static const wchar_t *const english[][2] = {
 	{ L"Bağlantı koptu, tekrar bağlanıyor...", L"Connection lost, connecting again..." },
 	{ L"Yeni ayarlarla yeniden bağlanıyor...", L"Reconnecting with new settings..." },
 	{ L"Ses kesiliyordu, sadece sesle yeniden bağlanıyor...", L"Sound kept breaking up, connecting again with sound only..." },
+	{ L"Görüntü takılıyordu, yeniden bağlanıyor...", L"The picture kept skipping, connecting again..." },
 	{ L"Kapalı. Başlamak için Ses veya Görüntü'ye bas", L"Off. Press Audio or Video to start" },
 	{ L"Önce Eşleştirme sayfasından PS5'i bağla", L"Link your PS5 on the Pairing page first" },
 	{ L"Bağlanıyor...", L"Connecting..." },

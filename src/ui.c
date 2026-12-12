@@ -25,6 +25,11 @@
 // warning used to suggest, makes it worse, so then the warning offers a higher one.
 #define LOOP_GAPS3 12 // in one warning window of 30 s
 #define LOOP_RAISE_BELOW_KBPS 15000
+// A loop that stays through this many windows in a row, though each asked for a fresh picture, gets a
+// new connection. On 2026-12-05 loops ran for 20 minutes and more, and restarting the app ended one at
+// once. At most once in LOOP_RESTART_REST_MS, so a link that loops anyway isn't cut again and again.
+#define LOOP_RESTART_WINDOWS 3
+#define LOOP_RESTART_REST_MS 600000
 // The PC's leg counts as fine at most this many lost pings in 30 and no reply slower than this
 #define MODEM_OK_LOST 2
 #define MODEM_OK_MS 150
@@ -86,6 +91,8 @@ static struct {
 	bool details, advanced, was_live, weak, volume_unsaved;
 	int weak_lost, weak_drops, weak_streak;
 	unsigned loop_gaps_seen, loop_gaps3_seen; // frame gap counts at the last warning window
+	int loop_windows; // warning windows in a row that were a frame loss loop
+	DWORD loop_restart_at; // when a loop last got a new connection
 	bool loop; // the last warning was the 3-frame loop, so its button raises the quality
 	double loss_peak; // highest packet loss seen in the current window, for the log
 	ULONG64 wifi_in, wifi_out; // bytes the PC's Wi-Fi had moved at the last window, for the log
@@ -1810,6 +1817,7 @@ static void connection_watch(void)
 				tray_note(L"PS5 bağlantısı koptu, yeniden deneniyor");
 		}
 		ui.weak = false;
+		ui.loop_windows = 0;
 		ui.loss_peak = 0;
 		ui.weak_lost = g.video_lost_total;
 		ui.weak_drops = g.audio_dropouts;
@@ -1905,7 +1913,19 @@ static void connection_watch(void)
 				WEAK_WINDOW_MS / 1000, loop_settings.kbps, fresh ? ", asking the PS5 for a fresh picture" : "");
 		if(fresh)
 			g.session.stream_connection.idr_wanted = 1;
+		ui.loop_windows = fresh ? ui.loop_windows + 1 : 0;
+		if(ui.loop_windows >= LOOP_RESTART_WINDOWS && (!ui.loop_restart_at || now - ui.loop_restart_at >= LOOP_RESTART_REST_MS))
+		{
+			CHIAKI_LOGI(&g.log, "Frame loss loop for %d s although fresh pictures were asked for, connecting again",
+					ui.loop_windows * WEAK_WINDOW_MS / 1000);
+			ui.loop_windows = 0;
+			ui.loop_restart_at = now ? now : 1;
+			InterlockedExchange(&g.restart_wanted, 1);
+			SetEvent(g.wake);
+		}
 	}
+	else
+		ui.loop_windows = 0;
 	ui.loss_peak = 0;
 	ui.weak_lost = g.video_lost_total;
 	ui.weak_drops = g.audio_dropouts;
@@ -2920,6 +2940,27 @@ static DWORD WINAPI test_drop_main(void *arg)
 	return 0;
 }
 
+// A frame loss loop through three warning windows in a row
+static DWORD WINAPI test_loop_restart_main(void *arg)
+{
+	(void)arg;
+	Sleep(2000);
+	while(!g.session_live || !g.want_video)
+		Sleep(1);
+	g.last_rx = GetTickCount();
+	g.connected = 1;
+	Sleep(700);
+	for(int i = 0; i < LOOP_RESTART_WINDOWS; i++)
+	{
+		g.last_rx = GetTickCount();
+		g.session.stream_connection.frame_gaps += 22;
+		g.session.stream_connection.frame_gaps3 += 20;
+		ui.weak_checked_at = GetTickCount() - WEAK_WINDOW_MS;
+		Sleep(700);
+	}
+	return 0;
+}
+
 // Video hidden on a connection with video, then the sound breaks up three times
 static DWORD WINAPI test_hide_drops_main(void *arg)
 {
@@ -3071,6 +3112,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	// A connection that drops mid-game, as when the router moves its Wi-Fi channel
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_DROP", NULL, 0))
 		CloseHandle(CreateThread(NULL, 0, test_drop_main, NULL, 0, NULL));
+	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_LOOP_RESTART", NULL, 0))
+		CloseHandle(CreateThread(NULL, 0, test_loop_restart_main, NULL, 0, NULL));
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_HIDE_DROPS", NULL, 0))
 		CloseHandle(CreateThread(NULL, 0, test_hide_drops_main, NULL, 0, NULL));
 #endif

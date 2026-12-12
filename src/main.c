@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.18"
+#define APP_VERSION "1.3.19"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -277,6 +277,7 @@ static struct {
 	int sess_mbps_n;
 	char update_tag[32];
 	volatile LONG network_changed, regist_rejected, muted, session_live, rumble_new, rumble_left, rumble_right;
+	volatile LONG restart_wanted; // the UI asks for a new connection, as for a frame loss loop that stays
 	volatile LONG rumble_ms; // how long the last rumble lasts unless a newer one replaces it
 	volatile LONG damaged_held; // smeared pictures not shown, the last whole one kept up instead
 	volatile LONG test_shown, test_shown_close;
@@ -2782,6 +2783,7 @@ static DWORD WINAPI worker_main(void *arg)
 			}
 			bool ended = InterlockedExchange(&g.ended, 0) != 0;
 			bool changed = stream_changed(&s, &run, run_video);
+			bool restart = InterlockedExchange(&g.restart_wanted, 0) && g.connected && !ended && want_any;
 			bool lighten = false;
 			if(running && run_video && !video_shown && hidden_base_at && g.connected && !ended && want_any && !want_video)
 			{
@@ -2809,7 +2811,7 @@ static DWORD WINAPI worker_main(void *arg)
 				if(g.connected)
 					set_status(want_video ? L"Bağlandı. Görüntü açık" : L"Bağlandı. Ses açık, görüntü gizli (açınca anında gelir)");
 			}
-			if(ended || !want_any || (want_video && !run_video) || changed || lighten)
+			if(ended || !want_any || (want_video && !run_video) || changed || lighten || restart)
 			{
 				hidden_base_at = 0;
 				bool was_connected = g.connected != 0;
@@ -2862,7 +2864,10 @@ static DWORD WINAPI worker_main(void *arg)
 					int delay = early ? RETRY_FAST_MS : RETRY_MAX_MS;
 					if(reason == CHIAKI_QUIT_REASON_STREAM_CONNECTION_REMOTE_SHUTDOWN && delay < RETRY_AFTER_SHUTDOWN_MS)
 						delay = RETRY_AFTER_SHUTDOWN_MS;
-					if(reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE && GetTickCount() - trying_since < IN_USE_QUIET_MS)
+					// A request that got no answer at all while the PS5 still lets go of our last connection
+					// is the same wait: on 2026-12-06 one came between two "in use" answers
+					if((reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_RP_IN_USE || reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN)
+						&& GetTickCount() - trying_since < IN_USE_QUIET_MS)
 						delay = RETRY_IN_USE_MS;
 					retry_at = GetTickCount() + delay;
 					const wchar_t *text = quit_reason_text(reason);
@@ -2885,6 +2890,8 @@ static DWORD WINAPI worker_main(void *arg)
 					retry_at = GetTickCount() + RECONNECT_MS;
 					if(lighten)
 						set_status(L"Ses kesiliyordu, sadece sesle yeniden bağlanıyor...");
+					else if(restart)
+						set_status(L"Görüntü takılıyordu, yeniden bağlanıyor...");
 					else if(want_any)
 						set_status(L"Yeni ayarlarla yeniden bağlanıyor...");
 				}
