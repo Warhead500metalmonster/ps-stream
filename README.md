@@ -44,7 +44,7 @@ If you play on a TV and use Discord on your PC, the usual way to get game audio 
 - **Play with any gamepad on your PC.** Turn on **Gamepad on PC** in Settings to play with an Xbox, DirectInput or other pad plugged into your PC. Pads SDL doesn't recognize use a common layout, so some buttons may differ. Back + Start is the PS button, and Back + Y is the touchpad.
 - **Instant mute.** Mute with the speaker icon or the hotkey. The connection stays open, so sound comes right back.
 - **Connection warnings.** The app tells you when Wi-Fi can't keep up and offers to lower the video quality. In the tray, it notifies you when the connection drops or returns.
-- **Turkish and English interface.**
+- **Turkish, English, and Brazilian Portuguese interface.** ([Leia em português](README.pt-BR.md))
 
 ## Getting started
 
