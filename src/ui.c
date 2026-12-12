@@ -78,7 +78,7 @@
 
 enum { UI_NONE, UI_NAV0, UI_NAV1, UI_NAV2, UI_AUDIO, UI_VIDEO, UI_MUTE, UI_LOWER, UI_HK_MUTE, UI_DETAILS, UI_ADVANCED, UI_SIMPLE, UI_APPLY, UI_FIND, UI_LOGIN, UI_ACCOUNT_CLEAR, UI_PAIR, UI_REPAIR,
 	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_CONTROLLER, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON,
-	UI_PRESET0 = 46, UI_RES0 = 52, UI_FPS0 = 60, UI_CODEC0 = 65, UI_LANG0 = 80, UI_MAX = 96 };
+	UI_PRESET0 = 46, UI_RES0 = 52, UI_FPS0 = 60, UI_CODEC0 = 65, UI_FSR = 70, UI_FSR_SHARP = 71, UI_VIBRATION = 72, UI_LANG0 = 80, UI_MAX = 96 };
 
 static struct {
 	GpGraphics *gx;
@@ -481,6 +481,9 @@ static void settings_commit(const Settings *s)
 	EnterCriticalSection(&g.lock);
 	g.settings = *s;
 	LeaveCriticalSection(&g.lock);
+	InterlockedExchange(&g.vibration, s->vibration ? 1 : 0);
+	if(!s->vibration)
+		haptics_stop_all();
 	ui.draft = *s;
 	if(device_changed)
 		g.audio_reopen = 1;
@@ -921,7 +924,7 @@ static bool settings_dirty(const Settings *a, const Settings *b)
 	return a->res != b->res || a->fps != b->fps || a->kbps != b->kbps || a->h265 != b->h265 || a->hw != b->hw
 		|| a->ao_kbps != b->ao_kbps || a->loss_pct != b->loss_pct
 		|| a->no_controller != b->no_controller || a->wifi_opt != b->wifi_opt || a->autostart_audio != b->autostart_audio
-		|| a->win_start != b->win_start || a->tray != b->tray || a->auto_wake != b->auto_wake || a->gamepad != b->gamepad
+		|| a->win_start != b->win_start || a->tray != b->tray || a->auto_wake != b->auto_wake || a->gamepad != b->gamepad || a->vibration != b->vibration
 		|| a->reconnect != b->reconnect || a->hotkey_audio != b->hotkey_audio || a->hotkey_video != b->hotkey_video || a->hotkey_mute != b->hotkey_mute
 		|| strcmp(a->device, b->device) != 0;
 }
@@ -948,6 +951,18 @@ static void device_picker(float x, float y, float w)
 		ui.open_device_menu = true;
 }
 
+static void fsr_apply_live(int fsr, int fsr_sharp)
+{
+	EnterCriticalSection(&g.lock);
+	g.settings.fsr = fsr;
+	g.settings.fsr_sharp = fsr_sharp;
+	LeaveCriticalSection(&g.lock);
+	config_set_int("fsr", fsr);
+	config_set_int("fsr_sharp", fsr_sharp);
+	InterlockedExchange(&g.video_redraw, 1);
+	video_wake();
+}
+
 static void page_settings_simple(void)
 {
 	Settings *d = &ui.draft;
@@ -967,9 +982,9 @@ static void page_settings_simple(void)
 		volume_set(d->volume);
 	swprintf(t, 64, tr(L"%%%d"), d->volume);
 	text(t, ui.semi, x + w - 64, y + 32, 64, 28, C_TEXT, 2, 1);
-	y += 86;
+	y += 80;
 	plain_switch(UI_AUTOSTART, L"Açılışta ses", L"Uygulama açılınca ses başlasın", x, y, w, &d->autostart_audio);
-	y += 66;
+	y += 54;
 	wchar_t pad_hint[96];
 	EnterCriticalSection(&g.lock);
 	if(!d->gamepad)
@@ -982,8 +997,17 @@ static void page_settings_simple(void)
 	plain_switch(UI_GAMEPAD, L"PC'deki gamepad", pad_hint, x, y, w, &d->gamepad);
 	if(mouse_in(x, y, w, 50))
 		ui.tip = L"Açılınca PS5'e kumanda bildirilir, DualSense'in düşebilir. Back+Start PS tuşu, Back+Y dokunmatik yüzeydir";
-	y += 66;
+	y += 54;
+	const wchar_t *vib_hint = (d->vibration && d->gamepad && g.haptics_dualsense_active)
+		? L"DualSense USB haptik aktif" : L"PS5 titreşimini koldan hisset";
+	plain_switch(UI_VIBRATION, L"Titreşim", vib_hint, x, y, w, &d->vibration);
+	y += 54;
 	plain_switch(UI_AUTOWAKE, L"PS5'i uyandır", L"Bağlanırken PS5 uykudaysa açılsın", x, y, w, &d->auto_wake);
+	y += 54;
+	int prev_fsr = d->fsr;
+	plain_switch(UI_FSR, L"FSR 1", L"Düşük çözünürlüklü görüntüyü keskinleştirir", x, y, w, &d->fsr);
+	if(d->fsr != prev_fsr)
+		fsr_apply_live(d->fsr, d->fsr_sharp);
 
 	x = rx + 24;
 	y = py + 20;
@@ -1059,10 +1083,19 @@ static void page_settings(void)
 	row_label(L"Codec", L"H.265 aynı bitrate'te daha temizdir. H.264 daha uyumludur.", x, y, pw - 40);
 	chips_row(UI_CODEC0, codec_names, 2, &d->h265, cx, y, cw);
 	y += 42;
-	row_label(L"Donanımla çöz", L"Görüntüyü ekran kartı çözer, işlemci rahatlar. Açık kalması önerilir.", x, y, pw - 40);
-	if(switch_toggle(UI_HW, cx, y + 2, d->hw != 0))
-		d->hw = !d->hw;
-	y += 50;
+	float col = (pw - 40 - 20) / 2, x2 = x + col + 20;
+	switch_row(UI_HW, L"Donanımla çöz", L"Görüntüyü ekran kartı çözer, işlemci rahatlar. Açık kalması önerilir.", x, y, col, &d->hw);
+	int prev_fsr = d->fsr;
+	switch_row(UI_FSR, L"FSR 1", L"AMD FSR 1 ile düşük çözünürlüklü görüntüyü büyütür ve keskinleştirir. Donanımla çözme gerekir.", x2, y, col, &d->fsr);
+	if(d->fsr != prev_fsr)
+		fsr_apply_live(d->fsr, d->fsr_sharp);
+	y += 38;
+	row_label(L"FSR keskinlik", L"FSR 1 keskinleştirme gücü (RCAS). Hemen uygulanır.", x, y, pw - 40);
+	if(slider(UI_FSR_SHARP, cx + 8, y, cw - 94, &d->fsr_sharp, 0, 100))
+		fsr_apply_live(d->fsr, d->fsr_sharp);
+	swprintf(t, 64, tr(L"%%%d"), d->fsr_sharp);
+	text(t, ui.body, cx + cw - 80, y, 80, 30, C_TEXT, 2, 1);
+	y += 42;
 	heading(L"SADECE SES MODU", x, y);
 	y += 30;
 	row_label(L"İstenen veri", L"PS5 görüntüyü yine 360p gönderir ama çözülmez. Wi-Fi'ın kötüyse en düşükte bırak. PS5 kabul etmezse 2 Mbps'ye döner.", x, y, pw - 40);
@@ -1071,15 +1104,16 @@ static void page_settings(void)
 	d->ao_kbps = steps * 100;
 	bitrate_text(t, 64, d->ao_kbps);
 	text(t, ui.body, cx + cw - 80, y, 80, 30, C_TEXT, 2, 1);
-	y += 46;
+	y += 44;
 	heading(L"GENEL", x, y);
 	y += 28;
-	float col = (pw - 40 - 20) / 2, x2 = x + col + 20;
 	switch_row(UI_WIFI, L"Düşük gecikme", L"Bağlıyken Windows'un Wi-Fi taramalarını durdurur, bilgisayarı uyanık tutar. Bağlantı kapanınca eski hâline döner.", x, y, col, &d->wifi_opt);
 	switch_row(UI_AUTOSTART, L"Açılışta ses", L"Uygulama açılınca ses kendiliğinden başlar. PS5 kapalıysa açılana kadar dener.", x2, y, col, &d->autostart_audio);
-	y += 40;
+	y += 38;
 	switch_row(UI_WINSTART, L"Windows ile başlat", L"Bilgisayar açılınca uygulama saatin yanında küçük olarak başlar.", x, y, col, &d->win_start);
 	switch_row(UI_TRAY, L"Tepsiye küçült", L"Küçültünce görev çubuğunda yer kaplamaz, saatin yanındaki simgede durur.", x2, y, col, &d->tray);
+	y += 36;
+	switch_row(UI_VIBRATION, L"Titreşim", L"PS5 titreşimini gamepad'e iletir. Kapatırsan kol hiç titreşmez.", x, y, col, &d->vibration);
 
 	x = rx + 20;
 	cx = rx + 150;
@@ -1268,17 +1302,19 @@ static void top_bar(void)
 			show_page(i);
 	}
 
-	if(chip(UI_LANG0, L"TR", 590, y + 4, 42, h - 8, !lang_english) && lang_english)
+	static const struct { int lang; const wchar_t *label; const char *code; } langs[] = {
+		{ LANG_TR, L"TR", "tr" },
+		{ LANG_EN, L"EN", "en" },
+		{ LANG_PT, L"PT", "pt" },
+	};
+	for(int i = 0; i < 3; i++)
 	{
-		lang_english = false;
-		config_set("lang", "tr");
-		edit_cues();
-	}
-	if(chip(UI_LANG0 + 1, L"EN", 636, y + 4, 42, h - 8, lang_english) && !lang_english)
-	{
-		lang_english = true;
-		config_set("lang", "en");
-		edit_cues();
+		if(chip(UI_LANG0 + i, langs[i].label, 536 + i * 46, y + 4, 42, h - 8, ui_lang == langs[i].lang) && ui_lang != langs[i].lang)
+		{
+			ui_lang = langs[i].lang;
+			config_set("lang", langs[i].code);
+			edit_cues();
+		}
 	}
 
 	wchar_t host[300];
@@ -3085,6 +3121,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 			return 0;
 		}
 	}
+	timeBeginPeriod(1);
 
 	wchar_t dir[MAX_PATH];
 	SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, dir);
@@ -3110,7 +3147,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	config_load();
 	char lang[8];
 	config_get("lang", lang, sizeof(lang));
-	lang_english = strcmp(lang, "en") == 0;
+	ui_lang = strcmp(lang, "en") == 0 ? LANG_EN : strcmp(lang, "pt") == 0 ? LANG_PT : LANG_TR;
 
 	g.dpi = GetDpiForSystem();
 #ifdef PSSTREAM_TEST
@@ -3130,6 +3167,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		g.dpi = MulDiv(g.dpi, room_w, S(UI_W));
 	g.wake = CreateEventW(NULL, FALSE, FALSE, NULL);
 	g.video_ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+	g.frame_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 	wcscpy(g.status, g.paired ? L"Kapalı. Başlamak için Ses veya Görüntü'de Aç'a bas" : L"Başlamadan önce PS5'i bir kere eşleştirmen gerekiyor");
 
 	ui_create(inst);
@@ -3248,5 +3286,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	if(g.update_restart)
 		update_finish();
 	log_close();
+	timeEndPeriod(1);
 	return 0;
 }

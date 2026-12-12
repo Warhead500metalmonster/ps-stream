@@ -35,6 +35,7 @@
 #include <dxgi.h>
 
 #include <windows.h>
+#include <mmsystem.h>
 #include <bcrypt.h>
 #include <commctrl.h>
 #include <shellapi.h>
@@ -49,6 +50,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "haptics.h"
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
@@ -199,9 +202,9 @@ static const Resolution resolutions[] = {
 #define RES_COUNT ((int)(sizeof(resolutions) / sizeof(resolutions[0])))
 
 typedef struct {
-	int res, fps, kbps, h265, hw;
+	int res, fps, kbps, h265, hw, fsr, fsr_sharp;
 	int ao_kbps; // audio only always asks for 360p, the least the PS5 accepts
-	int volume, buffer_ms, loss_pct, reconnect, no_controller, wifi_opt, autostart_audio, win_start, tray, auto_wake, gamepad;
+	int volume, buffer_ms, loss_pct, reconnect, no_controller, wifi_opt, autostart_audio, win_start, tray, auto_wake, gamepad, vibration;
 	int hotkey_audio, hotkey_video, hotkey_mute; // HKM_GETHOTKEY format
 	char device[256]; // empty is the system default
 } Settings;
@@ -249,7 +252,7 @@ static struct {
 	volatile LONG wifi_channel; // 0 when unknown or not on Wi-Fi
 	volatile LONG wifi_signal; // percent; WIFI_UNKNOWN when not measured, WIFI_NONE with no Wi-Fi connected
 	volatile LONG wifi_moved_at; // GetTickCount when the router moved its Wi-Fi to another channel mid-session, 0 for never
-	volatile LONG ended, connected, fatal, audio_reopen;
+	volatile LONG ended, connected, fatal, audio_reopen, video_redraw;
 	ChiakiQuitReason quit_reason;
 
 	ChiakiSession session;
@@ -277,13 +280,17 @@ static struct {
 	double sess_mbps_sum;
 	int sess_mbps_n;
 	char update_tag[32];
-	volatile LONG network_changed, regist_rejected, muted, session_live, rumble_new, rumble_left, rumble_right;
+	volatile LONG network_changed, regist_rejected, muted, session_live, vibration;
 	volatile LONG restart_wanted; // the UI asks for a new connection, as for a frame loss loop that stays
-	volatile LONG rumble_ms; // how long the last rumble lasts unless a newer one replaces it
 	volatile LONG damaged_held; // smeared pictures not shown, the last whole one kept up instead
 	volatile LONG test_shown, test_shown_close;
 	unsigned video_stream_fps; // frames a second the PS5 was asked for, to space pictures out // demo test: new pictures drawn, and drawn too soon to be seen
-	volatile LONG haptics_logged; // the first DualSense vibration of a session was logged
+	volatile LONG haptics_logged, haptics_dualsense_logged, haptics_dualsense_active;
+	SDL_AudioDeviceID haptics_dev;
+	HapticsState haptics_state;
+	uint16_t rumble_low, rumble_high;
+	uint32_t rumble_ms;
+	bool rumble_pending, rumble_stop, rumble_active, rumble_from_haptics;
 	CRITICAL_SECTION pad_lock, sdl_lock;
 	wchar_t pad_name[64];
 	int regist_tries;
@@ -303,7 +310,7 @@ static struct {
 	size_t volume_buf_size;
 
 	ChiakiFfmpegDecoder decoder;
-	HANDLE video_thread, video_ready;
+	HANDLE video_thread, video_ready, frame_event;
 	volatile LONG video_stop, frame_pending;
 	volatile LONG frames_fed; // complete frames handed to the decoder
 } g;
@@ -468,6 +475,7 @@ static void log_cb(ChiakiLogLevel level, const char *msg, void *user)
 // start of each connection. A thread of its own opens it now. Whoever uses g.audio_dev holds
 // audio_lock, so the device is never swapped or closed while sound is being queued to it.
 static SRWLOCK audio_lock = SRWLOCK_INIT;
+static SRWLOCK haptics_lock = SRWLOCK_INIT;
 static volatile LONG audio_opening, audio_open_again;
 
 static void audio_open_now(void)
@@ -753,13 +761,12 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 #define DAMAGED_HOLD_MS 1000
 // Wi-Fi hands over frames in bursts. Taking only the newest of a burst threw the others away (275 of
 // 600 frames in the burst demo), and two drawn within one refresh of the screen show as one. Frames
-// now wait in a short queue and are drawn at least this share of a frame's time apart; with more
-// waiting, closer together so the queue drains. A full queue lets the oldest go, so the delay stays
-// under a few frames.
-#define VIDEO_QUEUE_MAX 3
-#define VIDEO_PACE_SHARE 0.75
-#define VIDEO_PACE_BEHIND_SHARE 0.5
-#define VIDEO_PACE_MIN_MS 12.0
+// now wait in a 2-frame queue and drain faster so the delay stays minimal. A full queue lets the
+// oldest go, keeping input lag low.
+#define VIDEO_QUEUE_MAX 2
+#define VIDEO_PACE_SHARE 0.5
+#define VIDEO_PACE_BEHIND_SHARE 0.25
+#define VIDEO_PACE_MIN_MS 4.0
 
 static bool video_sample_cb(uint8_t *buf, size_t buf_size, int32_t frames_lost, bool frame_recovered, void *user)
 {
@@ -774,9 +781,8 @@ static void frame_available_cb(ChiakiFfmpegDecoder *decoder, void *user)
 	g.last_rx = GetTickCount();
 	if(InterlockedExchange(&g.frame_pending, 1))
 		return;
-	SDL_Event e = { 0 };
-	e.type = SDL_USEREVENT;
-	SDL_PushEvent(&e);
+	if(g.frame_event)
+		SetEvent(g.frame_event);
 }
 
 static int config_int(const char *key, int fallback, int min, int max);
@@ -785,6 +791,8 @@ static void config_set_int(const char *key, int value);
 // Hardware-decoded frames stay on the graphics card: its video processor converts and scales them
 // straight into the window. Copying each frame down to memory and back up cost about 4.5 ms at 1080p.
 #define GPU_VIEWS 32
+
+#include "fsr1.c"
 
 typedef struct {
 	AVD3D11VADeviceContext *hw; // the decoder's device, with the lock that guards its context
@@ -807,6 +815,8 @@ typedef struct {
 	bool crop_failed;
 	UINT vendor; // PCI vendor of the GPU the decoder runs on
 	bool vsr_logged;
+	Fsr1State fsr;
+	bool fsr_active, fsr_upscale;
 } GpuView;
 
 static void gpu_views_clear(GpuView *v)
@@ -821,6 +831,7 @@ static void gpu_views_clear(GpuView *v)
 
 static void gpu_close(GpuView *v)
 {
+	fsr1_close(&v->fsr);
 	gpu_views_clear(v);
 	if(v->crop)
 		ID3D11Texture2D_Release(v->crop);
@@ -878,7 +889,15 @@ static bool gpu_open(GpuView *v, SDL_Window *window, AVBufferRef *device)
 		ok = SUCCEEDED(IDXGIFactory_CreateSwapChain(factory, (IUnknown *)v->hw->device, &desc, &v->swap));
 		v->hw->unlock(v->hw->lock_ctx);
 		if(ok)
+		{
 			IDXGIFactory_MakeWindowAssociation(factory, v->hwnd, DXGI_MWA_NO_ALT_ENTER); // F11 stays SDL's
+			IDXGIDevice1 *dxgi1 = NULL;
+			if(SUCCEEDED(ID3D11Device_QueryInterface(v->hw->device, &IID_IDXGIDevice1, (void **)&dxgi1)))
+			{
+				IDXGIDevice1_SetMaximumFrameLatency(dxgi1, 1);
+				IDXGIDevice1_Release(dxgi1);
+			}
+		}
 	}
 	if(factory)
 		IDXGIFactory_Release(factory);
@@ -937,65 +956,111 @@ static void gpu_super_resolution(GpuView *v, int src_w, int src_h, int dest_w, i
 }
 
 // Must be called with the device lock held
-static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
+static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h, bool want_fsr)
 {
-	if(f->width != v->src_w || f->height != v->src_h || out_w != v->out_w || out_h != v->out_h || !v->vp)
+	RECT dest = gpu_fit(f->width, f->height, out_w, out_h);
+	int dest_w = dest.right - dest.left, dest_h = dest.bottom - dest.top;
+	bool upscale = dest_w > f->width || dest_h > f->height;
+	if(want_fsr && !v->fsr.failed && !v->fsr.ready)
+		fsr1_init(&v->fsr, v->hw->device);
+	bool use_fsr = want_fsr && v->fsr.ready && !v->fsr.failed;
+
+	for(int attempt = 0; attempt < 2; attempt++)
 	{
-		if(v->vp)
-			ID3D11VideoProcessor_Release(v->vp);
-		if(v->vpe)
-			ID3D11VideoProcessorEnumerator_Release(v->vpe);
-		v->vp = NULL;
-		v->vpe = NULL;
-		gpu_views_clear(v); // views belong to the enumerator they were made with
-		if(v->out)
-			ID3D11VideoProcessorOutputView_Release(v->out);
-		v->out = NULL;
-		D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc = { 0 };
-		desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-		desc.InputWidth = f->width;
-		desc.InputHeight = f->height;
-		desc.OutputWidth = out_w;
-		desc.OutputHeight = out_h;
-		desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
-		if(FAILED(ID3D11VideoDevice_CreateVideoProcessorEnumerator(v->vdev, &desc, &v->vpe))
-			|| FAILED(ID3D11VideoDevice_CreateVideoProcessor(v->vdev, v->vpe, 0, &v->vp)))
-			return false;
-		// Driver touch-ups like noise reduction cost time and aren't wanted on game footage
-		ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(v->vctx, v->vp, 0, FALSE);
-		ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(v->vctx, v->vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
-		D3D11_VIDEO_COLOR black = { .RGBA = { 0, 0, 0, 1 } };
-		ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(v->vctx, v->vp, FALSE, &black);
-		D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb = { 0 }; // full range RGB out
-		ID3D11VideoContext_VideoProcessorSetOutputColorSpace(v->vctx, v->vp, &rgb);
-		if(v->vctx1)
-			ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1(v->vctx1, v->vp, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-		// The decoder's textures are taller than the picture: rows are padded to a multiple of 16, or 128
-		// for H.265, so 1080p H.265 comes in a 1152-row texture. Without a source rectangle the padding
-		// was scaled in too and showed as a black band along the bottom.
-		RECT src = { 0, 0, f->width, f->height };
-		ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src);
-		RECT dest = gpu_fit(f->width, f->height, out_w, out_h);
-		ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &dest);
-		gpu_super_resolution(v, f->width, f->height, dest.right - dest.left, dest.bottom - dest.top);
-		v->src_w = f->width;
-		v->src_h = f->height;
+		bool need_rebuild = f->width != v->src_w || f->height != v->src_h || out_w != v->out_w || out_h != v->out_h
+			|| !v->vp || use_fsr != v->fsr_active || (use_fsr && upscale != v->fsr_upscale);
+		if(need_rebuild)
+		{
+			if(v->vp)
+				ID3D11VideoProcessor_Release(v->vp);
+			if(v->vpe)
+				ID3D11VideoProcessorEnumerator_Release(v->vpe);
+			v->vp = NULL;
+			v->vpe = NULL;
+			gpu_views_clear(v); // views belong to the enumerator they were made with
+			ID3D11DeviceContext_OMSetRenderTargets(v->hw->device_context, 0, NULL, NULL);
+			fsr1_release_targets(&v->fsr);
+			if(v->out)
+				ID3D11VideoProcessorOutputView_Release(v->out);
+			v->out = NULL;
+
+			int vp_w = use_fsr ? (upscale ? f->width : dest_w) : out_w;
+			int vp_h = use_fsr ? (upscale ? f->height : dest_h) : out_h;
+			D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc = { 0 };
+			desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+			desc.InputWidth = f->width;
+			desc.InputHeight = f->height;
+			desc.OutputWidth = vp_w;
+			desc.OutputHeight = vp_h;
+			desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+			if(FAILED(ID3D11VideoDevice_CreateVideoProcessorEnumerator(v->vdev, &desc, &v->vpe))
+				|| FAILED(ID3D11VideoDevice_CreateVideoProcessor(v->vdev, v->vpe, 0, &v->vp)))
+				return false;
+			// Driver touch-ups like noise reduction cost time and aren't wanted on game footage
+			ID3D11VideoContext_VideoProcessorSetStreamAutoProcessingMode(v->vctx, v->vp, 0, FALSE);
+			ID3D11VideoContext_VideoProcessorSetStreamFrameFormat(v->vctx, v->vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+			D3D11_VIDEO_COLOR black = { .RGBA = { 0, 0, 0, 1 } };
+			ID3D11VideoContext_VideoProcessorSetOutputBackgroundColor(v->vctx, v->vp, FALSE, &black);
+			D3D11_VIDEO_PROCESSOR_COLOR_SPACE rgb = { 0 }; // full range RGB out
+			ID3D11VideoContext_VideoProcessorSetOutputColorSpace(v->vctx, v->vp, &rgb);
+			if(v->vctx1)
+				ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1(v->vctx1, v->vp, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+			// The decoder's textures are taller than the picture: rows are padded to a multiple of 16, or 128
+			// for H.265, so 1080p H.265 comes in a 1152-row texture. Without a source rectangle the padding
+			// was scaled in too and showed as a black band along the bottom.
+			RECT src = { 0, 0, f->width, f->height };
+			ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src);
+			RECT vp_dest = use_fsr ? (RECT){ 0, 0, vp_w, vp_h } : dest;
+			ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &vp_dest);
+			if(!use_fsr)
+				gpu_super_resolution(v, f->width, f->height, dest_w, dest_h);
+			v->src_w = f->width;
+			v->src_h = f->height;
+		}
+		if(use_fsr && !v->fsr.back_rtv)
+		{
+			ID3D11DeviceContext_OMSetRenderTargets(v->hw->device_context, 0, NULL, NULL);
+			fsr1_release_targets(&v->fsr);
+			if(FAILED(IDXGISwapChain_ResizeBuffers(v->swap, 0, out_w, out_h, DXGI_FORMAT_UNKNOWN, 0)))
+				return false;
+			if(!fsr1_prepare(&v->fsr, v->hw->device, v->vdev, v->vpe, v->swap, f->width, f->height, dest_w, dest_h, upscale))
+			{
+				CHIAKI_LOGW(&g.log, "FSR 1 target setup failed for %dx%d -> %dx%d, falling back to video processor", f->width, f->height, dest_w, dest_h);
+				v->fsr.failed = true;
+				fsr1_release_targets(&v->fsr);
+				use_fsr = false;
+				v->src_w = 0; // force rebuild for direct mode
+				continue;
+			}
+			if(!v->fsr.logged)
+			{
+				v->fsr.logged = true;
+				CHIAKI_LOGI(&g.log, "FSR 1 active: %dx%d -> %dx%d (%s)", f->width, f->height, dest_w, dest_h, upscale ? "EASU + RCAS" : "RCAS");
+			}
+			v->out_w = out_w;
+			v->out_h = out_h;
+		}
+		else if(!use_fsr && !v->out)
+		{
+			ID3D11DeviceContext_OMSetRenderTargets(v->hw->device_context, 0, NULL, NULL);
+			fsr1_release_targets(&v->fsr);
+			if(FAILED(IDXGISwapChain_ResizeBuffers(v->swap, 0, out_w, out_h, DXGI_FORMAT_UNKNOWN, 0)))
+				return false;
+			ID3D11Texture2D *back = NULL;
+			if(FAILED(IDXGISwapChain_GetBuffer(v->swap, 0, &IID_ID3D11Texture2D, (void **)&back)))
+				return false;
+			D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc = { .ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D };
+			HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(v->vdev, (ID3D11Resource *)back, v->vpe, &desc, &v->out);
+			ID3D11Texture2D_Release(back);
+			if(FAILED(hr))
+				return false;
+			v->out_w = out_w;
+			v->out_h = out_h;
+		}
+		break;
 	}
-	if(!v->out)
-	{
-		if(FAILED(IDXGISwapChain_ResizeBuffers(v->swap, 0, out_w, out_h, DXGI_FORMAT_UNKNOWN, 0)))
-			return false;
-		ID3D11Texture2D *back = NULL;
-		if(FAILED(IDXGISwapChain_GetBuffer(v->swap, 0, &IID_ID3D11Texture2D, (void **)&back)))
-			return false;
-		D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc = { .ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D };
-		HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(v->vdev, (ID3D11Resource *)back, v->vpe, &desc, &v->out);
-		ID3D11Texture2D_Release(back);
-		if(FAILED(hr))
-			return false;
-		v->out_w = out_w;
-		v->out_h = out_h;
-	}
+	v->fsr_active = use_fsr;
+	v->fsr_upscale = upscale;
 	// An untagged stream gets BT.601, SDL's default, so the picture looks the same on both paths
 	bool bt709 = f->colorspace == AVCOL_SPC_BT709;
 	D3D11_VIDEO_PROCESSOR_COLOR_SPACE yuv = { 0 };
@@ -1096,7 +1161,7 @@ static ID3D11VideoProcessorInputView *gpu_visible(GpuView *v, const AVFrame *f, 
 	return v->crop_in;
 }
 
-static bool gpu_draw(GpuView *v, const AVFrame *f)
+static bool gpu_draw(GpuView *v, const AVFrame *f, bool want_fsr, int sharp_pct)
 {
 #ifdef PSSTREAM_TEST
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_GPU_FAIL", NULL, 0))
@@ -1107,15 +1172,29 @@ static bool gpu_draw(GpuView *v, const AVFrame *f)
 	if(client.right <= 0 || client.bottom <= 0)
 		return true; // minimized, nothing to draw into
 	v->hw->lock(v->hw->lock_ctx);
-	bool ok = gpu_prepare(v, f, client.right, client.bottom);
+	bool ok = gpu_prepare(v, f, client.right, client.bottom, want_fsr);
 	ID3D11VideoProcessorInputView *in = ok ? gpu_visible(v, f, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]) : NULL;
 	if(ok && !in)
 		in = gpu_input(v, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]);
 	if(in)
 	{
 		D3D11_VIDEO_PROCESSOR_STREAM stream = { .Enable = TRUE, .pInputSurface = in };
-		ok = SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out, 0, 1, &stream))
-			&& SUCCEEDED(IDXGISwapChain_Present(v->swap, 0, 0));
+		if(v->fsr_active)
+		{
+			ID3D11VideoProcessorOutputView *vp_out = v->fsr_upscale ? v->fsr.src_vpov : v->fsr.easu_vpov;
+			ok = SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, vp_out, 0, 1, &stream));
+			if(ok)
+			{
+				RECT dest = gpu_fit(f->width, f->height, client.right, client.bottom);
+				fsr1_run(&v->fsr, v->hw->device_context, f->width, f->height, client.right, client.bottom, dest, v->fsr_upscale, sharp_pct);
+				ok = SUCCEEDED(IDXGISwapChain_Present(v->swap, 0, 0));
+			}
+		}
+		else
+		{
+			ok = SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out, 0, 1, &stream))
+				&& SUCCEEDED(IDXGISwapChain_Present(v->swap, 0, 0));
+		}
 	}
 	v->hw->unlock(v->hw->lock_ctx);
 	return ok && in;
@@ -1263,6 +1342,7 @@ static double now_ms(void)
 static DWORD WINAPI video_thread_main(void *arg)
 {
 	(void)arg;
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
 	EnterCriticalSection(&g.sdl_lock);
 	bool video_ok = SDL_InitSubSystem(SDL_INIT_VIDEO) == 0;
 	LeaveCriticalSection(&g.sdl_lock);
@@ -1346,6 +1426,8 @@ static DWORD WINAPI video_thread_main(void *arg)
 		}
 
 		// Video turned off keeps the connection and hides the window; on again shows it at once
+		if(InterlockedExchange(&g.video_redraw, 0))
+			dirty = true;
 		bool show_window = g.want_video != 0;
 		if(window && !g.test_hidden && show_window != window_shown)
 		{
@@ -1359,46 +1441,49 @@ static DWORD WINAPI video_thread_main(void *arg)
 				SDL_HideWindow(window);
 			CHIAKI_LOGI(&g.log, "Video window %s", show_window ? "shown" : "hidden");
 		}
-		SDL_Event e;
-		int wait_ms = 100;
-		if(queue_n)
+		DWORD wait_ms = 100;
+		if(g.frame_pending)
+			wait_ms = 0;
+		else if(queue_n)
 		{
 			double left = show_at - now_ms();
-			wait_ms = left <= 0 ? 0 : left >= 100 ? 100 : (int)left + 1;
+			wait_ms = left <= 0 ? 0 : left >= 100 ? 100 : (DWORD)left;
 		}
-		if(SDL_WaitEventTimeout(&e, wait_ms))
+		if(wait_ms > 0)
+			MsgWaitForMultipleObjects(1, &g.frame_event, FALSE, wait_ms, QS_ALLINPUT);
+		else if(queue_n && !g.frame_pending && now_ms() < show_at)
+			SwitchToThread();
+		SDL_Event e;
+		while(SDL_PollEvent(&e))
 		{
-			do
+			if(e.type == SDL_QUIT)
+				PostMessageW(g.hwnd, WM_APP_VIDEO_CLOSED, 0, 0);
+			else if(e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_MAXIMIZED && !fullscreen)
 			{
-				if(e.type == SDL_QUIT)
-					PostMessageW(g.hwnd, WM_APP_VIDEO_CLOSED, 0, 0);
-				else if(e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_MAXIMIZED && !fullscreen)
-				{
-					// A maximized window is never 16:9 with the taskbar and title bar taking room, so the
-					// picture had bars at the sides. Maximize goes full screen instead; F11 or Esc comes back.
-					SDL_RestoreWindow(window);
-					fullscreen = true;
-					SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
-					CHIAKI_LOGI(&g.log, "Video window maximized, going full screen");
-					dirty = true;
-				}
-				else if(e.type == SDL_WINDOWEVENT || e.type == SDL_RENDER_TARGETS_RESET)
-					dirty = true;
-				else if(e.type == SDL_RENDER_DEVICE_RESET)
-				{
-					// A GPU reset or switch loses the texture; the next frame builds a new one
-					if(texture)
-						SDL_DestroyTexture(texture);
-					texture = NULL;
-					dirty = true;
-				}
-				else if(e.type == SDL_KEYDOWN && !e.key.repeat && (e.key.keysym.sym == SDLK_F11 || (e.key.keysym.sym == SDLK_ESCAPE && fullscreen)))
-				{
-					fullscreen = !fullscreen;
-					SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
-					dirty = true;
-				}
-			} while(SDL_PollEvent(&e));
+				// A maximized window is never 16:9 with the taskbar and title bar taking room, so the
+				// picture had bars at the sides. Maximize goes full screen instead; F11 or Esc comes back.
+				SDL_RestoreWindow(window);
+				fullscreen = true;
+				SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP);
+				CHIAKI_LOGI(&g.log, "Video window maximized, going full screen");
+				dirty = true;
+			}
+			else if(e.type == SDL_WINDOWEVENT || e.type == SDL_RENDER_TARGETS_RESET)
+				dirty = true;
+			else if(e.type == SDL_RENDER_DEVICE_RESET)
+			{
+				// A GPU reset or switch loses the texture; the next frame builds a new one
+				if(texture)
+					SDL_DestroyTexture(texture);
+				texture = NULL;
+				dirty = true;
+			}
+			else if(e.type == SDL_KEYDOWN && !e.key.repeat && (e.key.keysym.sym == SDLK_F11 || (e.key.keysym.sym == SDLK_ESCAPE && fullscreen)))
+			{
+				fullscreen = !fullscreen;
+				SDL_SetWindowFullscreen(window, fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+				dirty = true;
+			}
 		}
 		if(InterlockedExchange(&g.frame_pending, 0))
 		{
@@ -1528,7 +1613,11 @@ static DWORD WINAPI video_thread_main(void *arg)
 				shown = last;
 			}
 #endif
-			if(last && !gpu_draw(&gpu, last))
+			EnterCriticalSection(&g.lock);
+			int fsr_on = g.settings.fsr;
+			int fsr_sharp = g.settings.fsr_sharp;
+			LeaveCriticalSection(&g.lock);
+			if(last && !gpu_draw(&gpu, last, fsr_on != 0, fsr_sharp))
 			{
 				// Some drivers can't run the video processor; a black window would be worse than the copy
 				CHIAKI_LOGW(&g.log, "Drawing video on the GPU failed, drawing it with SDL instead");
@@ -1664,6 +1753,8 @@ static bool video_start(ChiakiCodec codec, unsigned int fps, bool hw)
 	g.frame_pending = 0;
 	g.video_stream_fps = fps;
 	ResetEvent(g.video_ready);
+	if(g.frame_event)
+		ResetEvent(g.frame_event);
 	g.video_thread = CreateThread(NULL, 0, video_thread_main, NULL, 0, NULL);
 	// SDL's event queue must exist before the decoder pushes to it
 	WaitForSingleObject(g.video_ready, INFINITE);
@@ -1673,18 +1764,26 @@ static bool video_start(ChiakiCodec codec, unsigned int fps, bool hw)
 static void video_stop(void)
 {
 	g.video_stop = 1;
+	if(g.frame_event)
+		SetEvent(g.frame_event);
 	WaitForSingleObject(g.video_thread, INFINITE);
 	CloseHandle(g.video_thread);
 	g.video_thread = NULL;
 	chiaki_ffmpeg_decoder_fini(&g.decoder);
 }
 
+static void video_wake(void)
+{
+	if(g.frame_event)
+		SetEvent(g.frame_event);
+}
+
 // ---------- gamepad ----------
 
 #define PAD_MAX 8
-#define PAD_POLL_MS 4
+#define PAD_POLL_MS 1
 #define PAD_IDLE_POLL_MS 100
-#define PAD_CHORD_DELAY_MS 120
+#define PAD_CHORD_DELAY_MS 80
 #define PAD_RUMBLE_MS 1000
 #define PAD_MAX_NAME 64
 
@@ -1882,12 +1981,112 @@ static void pad_test_script(void)
 }
 #endif
 
+static bool pad_is_dualsense(SDL_GameController *pad)
+{
+	if(!pad)
+		return false;
+	if(SDL_GameControllerGetType(pad) == SDL_CONTROLLER_TYPE_PS5)
+		return true;
+	Uint16 vid = SDL_GameControllerGetVendor(pad);
+	Uint16 pid = SDL_GameControllerGetProduct(pad);
+	return vid == 0x054C && (pid == 0x0CE6 || pid == 0x0DF2);
+}
+
+static bool str_contains_ci(const char *haystack, const char *needle)
+{
+	if(!haystack || !needle || !needle[0])
+		return false;
+	size_t nlen = strlen(needle);
+	for(const char *p = haystack; *p; p++)
+	{
+		size_t i = 0;
+		while(i < nlen && p[i])
+		{
+			char a = p[i];
+			char b = needle[i];
+			if(a >= 'A' && a <= 'Z')
+				a += 'a' - 'A';
+			if(b >= 'A' && b <= 'Z')
+				b += 'a' - 'A';
+			if(a != b)
+				break;
+			i++;
+		}
+		if(i == nlen)
+			return true;
+	}
+	return false;
+}
+
+static void haptics_audio_close(void)
+{
+	AcquireSRWLockExclusive(&haptics_lock);
+	SDL_AudioDeviceID old = g.haptics_dev;
+	g.haptics_dev = 0;
+	ReleaseSRWLockExclusive(&haptics_lock);
+	InterlockedExchange(&g.haptics_dualsense_active, 0);
+	if(old)
+		SDL_CloseAudioDevice(old);
+}
+
+static void haptics_audio_open_if_needed(void)
+{
+	Settings s = settings_get();
+	int n = SDL_GetNumAudioDevices(0);
+	for(int i = 0; i < n; i++)
+	{
+		const char *name = SDL_GetAudioDeviceName(i, 0);
+		if(!name || (s.device[0] && strcmp(name, s.device) == 0))
+			continue;
+		if(!str_contains_ci(name, "Wireless Controller") && !str_contains_ci(name, "DualSense"))
+			continue;
+		SDL_AudioSpec spec = { 0 };
+		if(SDL_GetAudioDeviceSpec(i, 0, &spec) != 0 || spec.channels < 4)
+			continue;
+		SDL_AudioSpec want = { 0 };
+		want.freq = HAPTICS_DUALSENSE_RATE;
+		want.format = AUDIO_S16SYS;
+		want.channels = 4;
+		want.samples = 256;
+		SDL_AudioDeviceID dev = SDL_OpenAudioDevice(name, 0, &want, NULL, 0);
+		if(!dev)
+			continue;
+		SDL_PauseAudioDevice(dev, 0);
+		AcquireSRWLockExclusive(&haptics_lock);
+		SDL_AudioDeviceID old = g.haptics_dev;
+		g.haptics_dev = dev;
+		ReleaseSRWLockExclusive(&haptics_lock);
+		if(old)
+			SDL_CloseAudioDevice(old);
+		InterlockedExchange(&g.haptics_dualsense_active, 1);
+		CHIAKI_LOGI(&g.log, "DualSense USB haptics audio open: %s (%d ch, %d Hz)", name, (int)want.channels, want.freq);
+		break;
+	}
+}
+
+static void haptics_stop_all(void)
+{
+	AcquireSRWLockExclusive(&haptics_lock);
+	haptics_state_reset(&g.haptics_state);
+	g.rumble_low = 0;
+	g.rumble_high = 0;
+	g.rumble_pending = false;
+	g.rumble_active = false;
+	g.rumble_stop = true;
+	if(g.haptics_dev)
+		SDL_ClearQueuedAudio(g.haptics_dev);
+	ReleaseSRWLockExclusive(&haptics_lock);
+}
+
 static DWORD WINAPI gamepad_main(void *arg)
 {
 	(void)arg;
+	SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 	SDL_GameController *pads[PAD_MAX] = { 0 };
 	bool sdl_on = false;
+	bool rumbling = false;
 	int devices_logged = -1;
+	DWORD haptics_scan_at = 0;
 	SDL_JoystickID open_failed = -1; // tried once, so the log isn't flooded every poll
 	while(!g.quit)
 	{
@@ -1897,13 +2096,19 @@ static DWORD WINAPI gamepad_main(void *arg)
 			{
 				for(int i = 0; i < PAD_MAX; i++)
 					if(pads[i])
+					{
+						SDL_GameControllerRumble(pads[i], 0, 0, 0);
 						SDL_GameControllerClose(pads[i]);
+					}
 				memset(pads, 0, sizeof(pads));
+				haptics_audio_close();
 				EnterCriticalSection(&g.sdl_lock);
 				SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
 				LeaveCriticalSection(&g.sdl_lock);
 				sdl_on = false;
+				rumbling = false;
 				devices_logged = -1;
+				haptics_scan_at = 0;
 				open_failed = -1;
 				pad_set_name("");
 			}
@@ -1942,9 +2147,11 @@ static DWORD WINAPI gamepad_main(void *arg)
 #ifdef PSSTREAM_TEST
 		pad_test_script();
 #endif
+		bool devices_changed = false;
 		if(SDL_NumJoysticks() != devices_logged)
 		{
 			devices_logged = SDL_NumJoysticks();
+			devices_changed = true;
 			CHIAKI_LOGI(&g.log, "Gamepad devices found: %d", devices_logged);
 		}
 
@@ -1982,11 +2189,14 @@ static DWORD WINAPI gamepad_main(void *arg)
 		ChiakiControllerState state;
 		chiaki_controller_state_set_idle(&state);
 		const char *name = "";
+		bool has_dualsense = false;
 		for(int i = 0; i < PAD_MAX; i++)
 		{
 			SDL_GameController *pad = pads[i];
 			if(!pad)
 				continue;
+			if(pad_is_dualsense(pad))
+				has_dualsense = true;
 			if(!name[0])
 				name = SDL_GameControllerName(pad) && SDL_GameControllerName(pad)[0] ? SDL_GameControllerName(pad) : "Gamepad";
 			pad_map_buttons(pad, &state.buttons);
@@ -2002,10 +2212,72 @@ static DWORD WINAPI gamepad_main(void *arg)
 		pad_apply_chords(&state.buttons);
 		pad_set_name(name);
 
-		if(InterlockedExchange(&g.rumble_new, 0))
+		bool vib_on = g.vibration != 0;
+		if(!has_dualsense || !vib_on)
+		{
+			if(g.haptics_dualsense_active)
+				haptics_audio_close();
+		}
+		else if(g.haptics_dualsense_active)
+		{
+			bool stopped = false;
+			AcquireSRWLockShared(&haptics_lock);
+			if(g.haptics_dev && SDL_GetAudioDeviceStatus(g.haptics_dev) == SDL_AUDIO_STOPPED)
+				stopped = true;
+			ReleaseSRWLockShared(&haptics_lock);
+			if(stopped)
+				haptics_audio_close();
+		}
+		else if(devices_changed || GetTickCount() - haptics_scan_at >= 3000)
+		{
+			haptics_scan_at = GetTickCount();
+			haptics_audio_open_if_needed();
+		}
+
+		bool do_pending = false, do_stop = false, from_haptics = false;
+		uint16_t low = 0, high = 0;
+		uint32_t ms = 0;
+		AcquireSRWLockExclusive(&haptics_lock);
+		do_pending = g.rumble_pending;
+		do_stop = g.rumble_stop;
+		low = g.rumble_low;
+		high = g.rumble_high;
+		ms = g.rumble_ms;
+		from_haptics = g.rumble_from_haptics;
+		g.rumble_pending = false;
+		g.rumble_stop = false;
+		ReleaseSRWLockExclusive(&haptics_lock);
+
+		if(!vib_on)
+		{
+			if(rumbling)
+			{
+				for(int i = 0; i < PAD_MAX; i++)
+					if(pads[i])
+						SDL_GameControllerRumble(pads[i], 0, 0, 0);
+				rumbling = false;
+			}
+		}
+		else if(do_stop)
+		{
 			for(int i = 0; i < PAD_MAX; i++)
 				if(pads[i])
-					SDL_GameControllerRumble(pads[i], (Uint16)(g.rumble_left * 257), (Uint16)(g.rumble_right * 257), g.rumble_ms ? (Uint32)g.rumble_ms : PAD_RUMBLE_MS);
+					SDL_GameControllerRumble(pads[i], 0, 0, 0);
+			rumbling = false;
+		}
+		else if(do_pending)
+		{
+			bool usb_ds = (g.haptics_dualsense_active != 0);
+			for(int i = 0; i < PAD_MAX; i++)
+			{
+				if(!pads[i])
+					continue;
+				if(from_haptics && usb_ds && pad_is_dualsense(pads[i]))
+					continue;
+				SDL_GameControllerRumble(pads[i], low, high, ms ? ms : PAD_RUMBLE_MS);
+			}
+			rumbling = (low != 0 || high != 0);
+		}
 
 		// The session can end at any moment, and the library rejects a repeat of the same state itself
 		bool live = false, sender = false;
@@ -2041,7 +2313,11 @@ static DWORD WINAPI gamepad_main(void *arg)
 	}
 	for(int i = 0; i < PAD_MAX; i++)
 		if(pads[i])
+		{
+			SDL_GameControllerRumble(pads[i], 0, 0, 0);
 			SDL_GameControllerClose(pads[i]);
+		}
+	haptics_audio_close();
 	return 0;
 }
 
@@ -2089,12 +2365,34 @@ static void session_event_cb(ChiakiEvent *event, void *user)
 			SetEvent(g.wake);
 			break;
 		case CHIAKI_EVENT_RUMBLE:
-			g.rumble_left = event->rumble.left;
-			g.rumble_right = event->rumble.right;
-			g.rumble_ms = PAD_RUMBLE_MS;
-			g.rumble_new = 1;
+			if(!g.vibration)
+				break;
+			AcquireSRWLockExclusive(&haptics_lock);
+			{
+				uint16_t low = (uint16_t)(event->rumble.left * 257);
+				uint16_t high = (uint16_t)(event->rumble.right * 257);
+				if(!low && !high)
+				{
+					g.rumble_stop = true;
+					g.rumble_pending = false;
+					g.rumble_active = false;
+					g.rumble_low = 0;
+					g.rumble_high = 0;
+				}
+				else
+				{
+					g.rumble_low = low;
+					g.rumble_high = high;
+					g.rumble_ms = PAD_RUMBLE_MS;
+					g.rumble_from_haptics = false;
+					g.rumble_pending = true;
+					g.rumble_active = true;
+				}
+			}
+			ReleaseSRWLockExclusive(&haptics_lock);
 			break;
 		case CHIAKI_EVENT_QUIT:
+			haptics_stop_all();
 			g.quit_reason = event->quit.reason;
 			CHIAKI_LOGI(&g.log, "Session quit: %s (%s)", chiaki_quit_reason_string(event->quit.reason),
 					event->quit.reason_str ? event->quit.reason_str : "");
@@ -2132,13 +2430,6 @@ static void host_set(const char *host)
 	LeaveCriticalSection(&g.lock);
 }
 
-// The haptics strength below which nothing is felt, as chiaki-ng uses it
-#define HAPTICS_MIN_STRENGTH 100
-// Each haptics piece covers 10 ms; a little longer keeps a steady vibration from stuttering
-#define HAPTICS_RUMBLE_MS 60
-
-// A DualSense gets its vibration as a sound wave rather than rumble commands. An Xbox or other pad can
-// only rumble, so the wave's loudness on each side becomes the rumble strength, as chiaki-ng does it.
 // The PS5 blanks what it won't stream, like some cutscenes and menus, and says so. With nothing set
 // for this, chiaki called an empty pointer and the app crashed (GTA 6, 2026-11-24 01:24).
 static void cant_display_cb(void *user, bool cant_display)
@@ -2150,35 +2441,101 @@ static void cant_display_cb(void *user, bool cant_display)
 			: (g.want_video ? L"Bağlandı. Görüntü açık" : L"Bağlandı. Ses açık"));
 }
 
+static void haptics_header_cb(ChiakiAudioHeader *header, void *user)
+{
+	(void)user;
+	if(!header || header->rate < 500 || header->rate > 96000)
+		return;
+	AcquireSRWLockExclusive(&haptics_lock);
+	haptics_state_init(&g.haptics_state, header->rate);
+	ReleaseSRWLockExclusive(&haptics_lock);
+}
+
 static void haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 {
 	(void)user;
+	if(!g.vibration)
+		return;
 	const size_t sample = 2 * sizeof(int16_t);
-	if(buf_size < sample || buf_size % sample)
+	if(!buf || buf_size < sample || buf_size % sample)
 		return;
-	size_t count = buf_size / sample;
-	uint32_t sum_l = 0, sum_r = 0;
-	for(size_t i = 0; i < count; i++)
+	size_t total_frames = buf_size / sample;
+	AcquireSRWLockExclusive(&haptics_lock);
+	if(g.haptics_dev)
 	{
-		int16_t l, r;
-		memcpy(&l, buf + i * sample, sizeof(l));
-		memcpy(&r, buf + i * sample + sizeof(l), sizeof(r));
-		sum_l += (uint32_t)abs(l) * 2;
-		sum_r += (uint32_t)abs(r) * 2;
+		if(SDL_GetQueuedAudioSize(g.haptics_dev) > HAPTICS_MAX_QUEUE_BYTES)
+			SDL_ClearQueuedAudio(g.haptics_dev);
+		bool has_signal = false;
+		size_t offset = 0;
+		while(offset < total_frames)
+		{
+			size_t chunk = total_frames - offset;
+			if(chunk > 16)
+				chunk = 16;
+			int16_t pcm[16 * 2];
+			int16_t quad_buf[2048 * 4];
+			memcpy(pcm, buf + offset * sample, chunk * sample);
+			for(size_t i = 0; i < chunk * 2; i++)
+				if(pcm[i] != 0)
+					has_signal = true;
+			size_t out_frames = haptics_upsample_dualsense(&g.haptics_state, pcm, chunk, quad_buf, 2048);
+			if(out_frames)
+				SDL_QueueAudio(g.haptics_dev, quad_buf, (Uint32)(out_frames * 4 * sizeof(int16_t)));
+			offset += chunk;
+		}
+		if(has_signal && !InterlockedExchange(&g.haptics_dualsense_logged, 1))
+			CHIAKI_LOGI(&g.log, "PS5 native DualSense haptics active");
 	}
-	uint32_t left = sum_l / count, right = sum_r / count;
-	left = left > HAPTICS_MIN_STRENGTH ? (left > 65535 ? 65535 : left) : 0;
-	right = right > HAPTICS_MIN_STRENGTH ? (right > 65535 ? 65535 : right) : 0;
-	LONG l8 = (LONG)((left + 256) / 257), r8 = (LONG)((right + 256) / 257);
-	// Quiet pieces only matter when they end a vibration
-	if(!l8 && !r8 && !g.rumble_left && !g.rumble_right)
-		return;
-	if((l8 || r8) && !InterlockedExchange(&g.haptics_logged, 1))
-		CHIAKI_LOGI(&g.log, "PS5 vibration reached the gamepad");
-	g.rumble_left = l8;
-	g.rumble_right = r8;
-	g.rumble_ms = HAPTICS_RUMBLE_MS;
-	g.rumble_new = 1;
+	uint16_t low = 0, high = 0;
+	size_t offset = 0;
+	while(offset < total_frames)
+	{
+		size_t chunk = total_frames - offset;
+		if(chunk > 256)
+			chunk = 256;
+		int16_t pcm[256 * 2];
+		memcpy(pcm, buf + offset * sample, chunk * sample);
+		uint16_t c_low = 0, c_high = 0;
+		haptics_analyze_frame(&g.haptics_state, pcm, chunk, &c_low, &c_high);
+		if(c_low > low)
+			low = c_low;
+		if(c_high > high)
+			high = c_high;
+		offset += chunk;
+	}
+	if(!low && !high)
+	{
+		if(g.rumble_active)
+		{
+			g.rumble_active = false;
+			g.rumble_stop = true;
+			g.rumble_pending = false;
+			g.rumble_low = 0;
+			g.rumble_high = 0;
+		}
+	}
+	else
+	{
+		if(g.rumble_pending && g.rumble_from_haptics)
+		{
+			if(low > g.rumble_low)
+				g.rumble_low = low;
+			if(high > g.rumble_high)
+				g.rumble_high = high;
+		}
+		else
+		{
+			g.rumble_low = low;
+			g.rumble_high = high;
+		}
+		g.rumble_ms = HAPTICS_RUMBLE_MS;
+		g.rumble_from_haptics = true;
+		g.rumble_pending = true;
+		g.rumble_active = true;
+		if(!InterlockedExchange(&g.haptics_logged, 1))
+			CHIAKI_LOGI(&g.log, "PS5 vibration reached the gamepad");
+	}
+	ReleaseSRWLockExclusive(&haptics_lock);
 }
 
 static bool session_start(bool video, const Settings *s, bool safe)
@@ -2254,8 +2611,13 @@ static bool session_start(bool video, const Settings *s, bool safe)
 	chiaki_session_set_audio_sink(&g.session, &sink);
 	if(info.enable_dualsense)
 	{
+		AcquireSRWLockExclusive(&haptics_lock);
+		haptics_state_init(&g.haptics_state, HAPTICS_DEFAULT_RATE);
+		ReleaseSRWLockExclusive(&haptics_lock);
 		g.haptics_logged = 0;
+		g.haptics_dualsense_logged = 0;
 		ChiakiAudioSink haptics = { 0 };
+		haptics.header_cb = haptics_header_cb;
 		haptics.frame_cb = haptics_frame_cb;
 		chiaki_session_set_haptics_sink(&g.session, &haptics);
 	}
@@ -2297,6 +2659,7 @@ static void session_stop(bool video)
 	chiaki_session_stop(&g.session);
 	chiaki_session_join(&g.session);
 	chiaki_session_fini(&g.session);
+	haptics_stop_all();
 	g.connected = 0;
 	if(video)
 		video_stop();
@@ -3189,6 +3552,8 @@ static void config_load(void)
 	s->kbps = config_int("kbps", p->kbps, 500, 100000);
 	s->h265 = config_int("h265", p->h265, 0, 1);
 	s->hw = config_int("hw", 1, 0, 1);
+	s->fsr = config_int("fsr", 0, 0, 1);
+	s->fsr_sharp = config_int("fsr_sharp", 80, 0, 100);
 	g.hevc_hw = s->hw && hevc_hw_supported();
 	CHIAKI_LOGI(&g.log, "H.265 hardware decoding %s", g.hevc_hw ? "available, presets use it" : "not available, presets use H.264");
 	presets_follow_codec(s);
@@ -3215,6 +3580,8 @@ static void config_load(void)
 	s->reconnect = config_int("reconnect", 1, 0, 1);
 	s->no_controller = config_int("no_controller", 1, 0, 1);
 	s->gamepad = config_int("gamepad", 0, 0, 1);
+	s->vibration = config_int("vibration", 1, 0, 1);
+	g.vibration = s->vibration;
 	s->wifi_opt = config_int("wifi_opt", 1, 0, 1);
 	s->autostart_audio = config_int("autostart_audio", 1, 0, 1);
 	s->win_start = win_start_get();
@@ -3238,6 +3605,8 @@ static void config_save_settings(const Settings *s)
 	config_set_int("kbps", s->kbps);
 	config_set_int("h265", s->h265);
 	config_set_int("hw", s->hw);
+	config_set_int("fsr", s->fsr);
+	config_set_int("fsr_sharp", s->fsr_sharp);
 	config_set_int("ao_kbps", s->ao_kbps);
 	config_set_int("volume", s->volume);
 	config_set_int("buffer_ms", s->buffer_ms);
@@ -3245,6 +3614,7 @@ static void config_save_settings(const Settings *s)
 	config_set_int("reconnect", s->reconnect);
 	config_set_int("no_controller", s->no_controller);
 	config_set_int("gamepad", s->gamepad);
+	config_set_int("vibration", s->vibration);
 	config_set_int("wifi_opt", s->wifi_opt);
 	config_set_int("autostart_audio", s->autostart_audio);
 	config_set_int("tray", s->tray);
