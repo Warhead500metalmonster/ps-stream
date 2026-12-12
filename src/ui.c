@@ -30,6 +30,10 @@
 // once. At most once in LOOP_RESTART_REST_MS, so a link that loops anyway isn't cut again and again.
 #define LOOP_RESTART_WINDOWS 3
 #define LOOP_RESTART_REST_MS 600000
+// The PC downloading this much on top of the stream, with the PC to modem link weak too, is what made
+// the sound break up on 2026-12-12: 16 to 20 Mbps down on the PC's 2.4 GHz Wi-Fi, ping to the modem
+// up to 295 ms, for a stream of 0.9 Mbps
+#define PC_DOWNLOAD_BUSY_MBPS 8
 // The PC's leg counts as fine at most this many lost pings in 30 and no reply slower than this
 #define MODEM_OK_LOST 2
 #define MODEM_OK_MS 150
@@ -1768,8 +1772,9 @@ static void tray_note(const wchar_t *text)
 // What the PC's Wi-Fi carried in all, both ways, since the last window. The stream is only part of
 // the download, so a much bigger download or any big upload (a Discord stream, a game update) tells
 // that the PC itself is taking the Wi-Fi time the PS5 stream needs.
-static void wifi_traffic(char *out, size_t size, DWORD now)
+static void wifi_traffic(char *out, size_t size, DWORD now, double *down_mbps)
 {
+	*down_mbps = -1;
 	MIB_IF_TABLE2 *table = NULL;
 	if(GetIfTable2(&table) != NO_ERROR)
 		return;
@@ -1798,7 +1803,8 @@ static void wifi_traffic(char *out, size_t size, DWORD now)
 		return;
 	ULONG64 din = in - old_in, dout = out_bytes - old_out;
 	double secs = elapsed / 1000.0;
-	snprintf(out, size, ", PC Wi-Fi down %.1f Mbps, up %.1f Mbps", din * 8 / secs / 1e6, dout * 8 / secs / 1e6);
+	*down_mbps = din * 8 / secs / 1e6;
+	snprintf(out, size, ", PC Wi-Fi down %.1f Mbps, up %.1f Mbps", *down_mbps, dout * 8 / secs / 1e6);
 }
 
 // Runs from the half-second timer, whether the window is showing or not.
@@ -1863,7 +1869,18 @@ static void connection_watch(void)
 	if(now - ui.weak_checked_at < WEAK_WINDOW_MS)
 		return;
 	char traffic[64] = "";
-	wifi_traffic(traffic, sizeof(traffic), now);
+	double down_mbps;
+	wifi_traffic(traffic, sizeof(traffic), now, &down_mbps);
+	// What the stream itself brings, so the rest is the PC's own downloads. With video off the PS5 still
+	// sends the small picture that isn't shown.
+	double stream_mbps = g.want_video ? (g.sess_mbps_n ? g.sess_mbps_sum / g.sess_mbps_n : 0.0) : settings_get().ao_kbps / 1000.0 + 0.5;
+#ifdef PSSTREAM_TEST
+	// No real Wi-Fi traffic to count in a test, so it says how much the PC downloads
+	char fake_download[16];
+	if(GetEnvironmentVariableA("PSSTREAM_TEST_PC_DOWNLOAD", fake_download, sizeof(fake_download)))
+		down_mbps = atof(fake_download);
+#endif
+	double pc_download = down_mbps - stream_mbps;
 	int lost = g.video_lost_total - ui.weak_lost, drops = g.audio_dropouts - ui.weak_drops;
 	LONG gap = InterlockedExchange(&g.audio_gap_max, 0), drained = InterlockedExchange(&g.audio_drained, 0);
 	LONG presses = InterlockedExchange(&g.pad_presses, 0);
@@ -1939,8 +1956,9 @@ static void connection_watch(void)
 	bool long_bad = ui.weak_streak == WEAK_STREAK_MODEM;
 	if(weak_now && (long_bad || !ui.weak_shown_at || now - ui.weak_shown_at > WEAK_REPEAT_MS))
 	{
-		CHIAKI_LOGI(&g.log, "Weak connection warning shown%s%s", long_bad ? ", 2 minutes in a row" : "",
-				!modem_known ? "" : pc_leg_ok ? ", PC to modem fine" : ", PC to modem weak too");
+		bool pc_busy = modem_known && !pc_leg_ok && pc_download >= PC_DOWNLOAD_BUSY_MBPS;
+		CHIAKI_LOGI(&g.log, "Weak connection warning shown%s%s%s", long_bad ? ", 2 minutes in a row" : "",
+				!modem_known ? "" : pc_leg_ok ? ", PC to modem fine" : ", PC to modem weak too", pc_busy ? ", the PC is downloading" : "");
 		ui.weak = true;
 		ui.weak_shown_at = now;
 		ui.loop = loop_now;
@@ -1957,6 +1975,15 @@ static void connection_watch(void)
 				tray_note(L"Bağlantı 2 dakikadır kötü. Modemi kapatıp açmak genelde düzeltir");
 			set_status(pc_leg_ok ? L"Bağlantı 2 dakikadır kötü. Bilgisayarın Wi-Fi'ı sağlam, sorun PS5 ile modem arasında. Modemi kapatıp açmak genelde düzeltir"
 					: L"Bağlantı 2 dakikadır kötü. Modemi kapatıp açmak genelde düzeltir");
+		}
+		else if(pc_busy)
+		{
+			wchar_t text[256];
+			swprintf(text, 256, tr(g.want_video ? L"Görüntü takılıyor: bu bilgisayar şu an internetten bir şey indiriyor (%.0f Mbps) ve Wi-Fi'ı oyunla paylaşıyor. İndirmeyi veya güncellemeyi durdurmak düzeltir"
+					: L"Ses kesiliyor: bu bilgisayar şu an internetten bir şey indiriyor (%.0f Mbps) ve Wi-Fi'ı oyunla paylaşıyor. İndirmeyi veya güncellemeyi durdurmak düzeltir"), pc_download);
+			set_status(text);
+			if(!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd))
+				tray_note(L"Bilgisayar internetten bir şey indiriyor, oyun takılıyor");
 		}
 		else if(loop_now)
 		{
@@ -2603,6 +2630,13 @@ static DWORD WINAPI ui_test_main(void *arg)
 			Sleep(12000);
 			ui.weak_streak = WEAK_STREAK_MODEM - 1;
 		}
+		if(GetEnvironmentVariableW(L"PSSTREAM_TEST_PC_DOWNLOAD", NULL, 0))
+		{
+			// The PC to modem link weak too, as when the PC itself downloads
+			g.modem_answers = 1;
+			InterlockedExchange(&g.modem_sent, 30);
+			InterlockedExchange(&g.modem_lost, 10);
+		}
 		ui.weak_checked_at -= WEAK_WINDOW_MS;
 		g.wifi_channel = 6;
 		InterlockedExchangeAdd(&g.video_lost_total, 40);
@@ -2804,7 +2838,8 @@ static DWORD WINAPI demo_main(void *arg)
 // is a steady tone, so nothing counts as quiet. Gaps are either held back and then sent at once, as
 // weak Wi-Fi does, or lost for good. Patterns: GTA (2026-11-19 video sessions, every 3 s), START
 // (the audio only start of 2026-11-24 12:02: 171, 157 and 531 ms in the first 7 s), LOSS, and SPIKE
-// (2026-12-05 19:38: a single 625 ms gap on Wi-Fi that was fine before and after).
+// (2026-12-05 19:38: a single 625 ms gap on Wi-Fi that was fine before and after), and BAD (2026-12-12
+// 15:28: 10 or so gaps of 200 to 800 ms in every 30 s while the PC downloaded at 20 Mbps).
 static DWORD WINAPI audio_gap_test_main(void *arg)
 {
 	(void)arg;
@@ -2815,18 +2850,22 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 	audio_settings_cb(2, 48000, NULL);
 	static int16_t tone[480 * 2];
 	static const int gta[] = { 300, 350, 400, 250, 380 };
+	static const int bad[] = { 200, 450, 250, 800, 300, 600 };
 	LONG drained = 0;
 	double queued_sum = 0;
 	int queued_n = 0, silent_ms = 0, longest_silence = 0, silence = 0;
 	DWORD start = GetTickCount(), next = start;
 	int piece = 0, held = 0, wave = 0;
 	bool start_pattern = strcmp(pattern, "START") == 0, loss = strcmp(pattern, "LOSS") == 0, spike = strcmp(pattern, "SPIKE") == 0;
+	bool bad_pattern = strcmp(pattern, "BAD") == 0;
 	int seconds = start_pattern ? 20 : 45;
 	while(GetTickCount() - start < (DWORD)seconds * 1000 && !g.quit)
 	{
 		bool gap;
 		if(spike)
 			gap = piece >= 500 && piece < 563;
+		else if(bad_pattern)
+			gap = piece % 250 >= 250 - bad[(piece / 250) % 6] / 10;
 		else if(start_pattern)
 			gap = (piece >= 140 && piece < 157) || (piece >= 440 && piece < 456) || (piece >= 640 && piece < 693);
 		else

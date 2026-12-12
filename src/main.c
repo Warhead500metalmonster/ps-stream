@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.19"
+#define APP_VERSION "1.3.20"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -261,6 +261,7 @@ static struct {
 	int audio_target_ms;
 	DWORD audio_last_dropout, connected_at;
 	DWORD audio_dropout_at; // the last dropout, which the buffer shrinking doesn't move
+	bool audio_dropout_again; // the last dropout came within AUDIO_REPEAT_MS of the one before
 	volatile DWORD last_rx; // when the PS5 last sent sound or a picture
 	DWORD audio_rx_at; // when the last sound arrived, 0 at the start of a session
 	DWORD audio_first_at, audio_drained_at; // first sound of this session, last skipped piece
@@ -497,6 +498,7 @@ static void audio_open_now(void)
 			g.audio_target_ms = AUDIO_START_MAX_MS;
 		g.audio_last_dropout = GetTickCount();
 		g.audio_dropout_at = 0;
+		g.audio_dropout_again = false;
 	}
 	ReleaseSRWLockExclusive(&audio_lock);
 	if(old)
@@ -636,7 +638,9 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 	int learned = g.audio_target_ms > target_max ? target_max : g.audio_target_ms;
 	int warm = s.buffer_ms < AUDIO_WARMUP_TARGET_MS ? s.buffer_ms : AUDIO_WARMUP_TARGET_MS;
 	int target = warming && warm > learned ? warm : learned;
-	bool burst = !warming && g.audio_dropout_at && now - g.audio_dropout_at < AUDIO_BURST_WINDOW_MS
+	// Only after a gap on its own. When they keep coming, the next one drains the backlog anyway: cut
+	// down, it left a skip and then a longer silence each time, 5 of each in 45 s of the 2026-12-12 gaps.
+	bool burst = !warming && g.audio_dropout_at && !g.audio_dropout_again && now - g.audio_dropout_at < AUDIO_BURST_WINDOW_MS
 		&& queued > (Uint32)(target + AUDIO_BURST_SLACK_MS) * bytes_per_ms;
 	if(burst || queued > (Uint32)(warming ? 2 * backlog_max : backlog_max) * bytes_per_ms)
 	{
@@ -671,6 +675,7 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 		InterlockedIncrement(&g.audio_dropouts);
 		bool again = g.audio_dropout_at && now - g.audio_dropout_at < AUDIO_REPEAT_MS;
 		g.audio_dropout_at = now;
+		g.audio_dropout_again = again;
 		if(g.audio_target_ms < target_max)
 		{
 			// Straight to a gap that keeps coming, instead of one small step per dropout
