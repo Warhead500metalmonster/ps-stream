@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.20"
+#define APP_VERSION "1.3.21"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -210,11 +210,16 @@ typedef struct {
 	int res, fps, kbps, h265;
 } Preset;
 
+// The caps come from every session logged from 2026-11-27 to 12-13, by the cap they ran at: 0.5 Mbps
+// 17 fps with 31 three-frame losses a minute, 6 Mbps 22.5 fps and 25, 15 Mbps 26.2 fps and 4.4,
+// 28.5 to 29 Mbps 27 to 29 fps and 0 to 2.6. The PS5 sends far less than the cap (2 to 8 Mbps at 29),
+// so a higher cap adds little to the Wi-Fi but leaves room for the frame that repairs a lost one.
+// Lowest and Low trade resolution for that room instead of starving the repair.
 static const Preset presets[] = {
-	{ 1, 30, 500, 0 },
-	{ 1, 30, 2000, 0 },
-	{ 3, 30, 6000, 0 },
-	{ 4, 60, 20000, 0 },
+	{ 1, 30, 3000, 0 },
+	{ 2, 30, 8000, 0 },
+	{ 3, 30, 28500, 0 },
+	{ 4, 30, 30000, 0 },
 	{ 4, 60, 50000, 1 },
 };
 #define PRESET_COUNT ((int)(sizeof(presets) / sizeof(presets[0])))
@@ -3108,18 +3113,24 @@ static int hotkey_load(const char *key, int fallback)
 // H.264 where it doesn't. 360p needs it for more than the saving: chiaki can only point a frame whose
 // reference was lost at another one in H.265, and in H.264 one lost frame stopped the picture until
 // the PS5 sent a whole new one (2683 of 2683 such frames in the session of 2026-11-22 01:30).
-// Balanced in H.265 allows 15 Mbps. The PS5 sends far less than the cap (5 to 7 Mbps at a 29 Mbps cap),
-// but at 6 Mbps it had no room for the frame it sends to repair a lost one. The frames behind it got
-// lost, which needed another repair: 1852 times in 38 minutes on 2026-12-01, 3 frames each, against
-// none at 28.5 Mbps the same night. The picture ran at 22 fps instead of 29.
-// Before that Balanced kept the 6 Mbps of its H.264 version: at 3.5 Mbps the PS5 sent at most 2 Mbps, and a
-// detailed game like GTA 6 turned blurry. H.265 spends the same data on a cleaner picture instead.
+// The caps are the same as above, from the same sessions, which all ran in H.265. At 6 Mbps the PS5 had
+// no room for the frame it sends to repair a lost one, and the frames behind it got lost too: 1852 times
+// in 38 minutes on 2026-12-01, 3 frames each, against none at 28.5 Mbps the same night.
 static const Preset presets_hevc[] = {
-	{ 1, 30, 500, 1 },
-	{ 1, 30, 2000, 1 },
-	{ 3, 30, 15000, 1 },
-	{ 4, 60, 12000, 1 },
+	{ 1, 30, 3000, 1 },
+	{ 2, 30, 8000, 1 },
+	{ 3, 30, 28500, 1 },
+	{ 4, 30, 30000, 1 },
 	{ 4, 60, 50000, 1 },
+};
+
+// What the presets were up to 1.3.20, in both codecs, so settings left on one move to the new one
+static const Preset presets_old[][5] = {
+	{ { 1, 30, 500, 0 }, { 1, 30, 2000, 0 }, { 3, 30, 6000, 0 }, { 4, 60, 20000, 0 }, { 4, 60, 50000, 1 } },
+	{ { 1, 30, 500, 1 }, { 1, 30, 2000, 1 }, { 3, 30, 15000, 1 }, { 4, 60, 12000, 1 }, { 4, 60, 50000, 1 } },
+	// Balanced as 1.2.0 to 1.3.0 and 1.3.1 to 1.3.12 had it
+	{ { 0 }, { 0 }, { 3, 30, 3500, 1 }, { 0 }, { 0 } },
+	{ { 0 }, { 0 }, { 3, 30, 6000, 1 }, { 0 }, { 0 } },
 };
 
 static const Preset *preset_at(int i)
@@ -3147,24 +3158,32 @@ static bool hevc_hw_supported(void)
 	return ok;
 }
 
+static bool preset_is(const Preset *p, const Settings *s)
+{
+	return p->kbps && p->res == s->res && p->fps == s->fps && p->kbps == s->kbps && p->h265 == s->h265;
+}
+
 // Settings left on a preset follow it to the codec this PC can decode, both ways, so a preset picked
-// before H.265 presets existed, or on another graphics card, still reads as that preset
+// before H.265 presets existed, or on another graphics card, still reads as that preset. A preset as
+// an older version had it moves to today's. Settings picked by hand stay.
 static void presets_follow_codec(Settings *s)
 {
-	// Balanced as 1.2.0 to 1.3.0 and 1.3.1 to 1.3.12 had it moves to today's Balanced too
-	static const int old_balanced_kbps[] = { 3500, 6000 };
 	for(int i = 0; i < PRESET_COUNT; i++)
 	{
-		const Preset *other = g.hevc_hw ? &presets[i] : &presets_hevc[i], *now = preset_at(i);
-		bool was_balanced = false;
-		for(int k = 0; k < 2; k++)
-			was_balanced |= i == PRESET_DEFAULT && s->res == 3 && s->fps == 30 && s->h265 == 1 && s->kbps == old_balanced_kbps[k];
-		if((was_balanced || (other->res == s->res && other->fps == s->fps && other->kbps == s->kbps && other->h265 == s->h265))
-			&& (now->kbps != s->kbps || now->h265 != s->h265))
+		const Preset *now = preset_at(i);
+		bool was = preset_is(g.hevc_hw ? &presets[i] : &presets_hevc[i], s);
+		for(size_t k = 0; k < sizeof(presets_old) / sizeof(presets_old[0]); k++)
+			was |= preset_is(&presets_old[k][i], s);
+		if(was && !preset_is(now, s))
 		{
-			CHIAKI_LOGI(&g.log, "Quality preset %d moves to %s at %d kbps", i, now->h265 ? "H.265" : "H.264", now->kbps);
+			CHIAKI_LOGI(&g.log, "Quality preset %d moves to %dp%s %s at %d kbps", i, resolutions[now->res].height,
+					now->fps == 60 ? " 60" : "", now->h265 ? "H.265" : "H.264", now->kbps);
+			s->res = now->res;
+			s->fps = now->fps;
 			s->kbps = now->kbps;
 			s->h265 = now->h265;
+			config_set_int("res", s->res);
+			config_set_int("fps", s->fps);
 			config_set_int("kbps", s->kbps);
 			config_set_int("h265", s->h265);
 			return;
@@ -3216,6 +3235,20 @@ static void config_load(void)
 	s->no_controller = config_int("no_controller", 1, 0, 1);
 	s->gamepad = config_int("gamepad", 0, 0, 1);
 	s->wifi_opt = config_int("wifi_opt", 1, 0, 1);
+	// Once, with 1.3.21's presets. Sound only asks the PS5 for a picture nobody sees, and at 2 Mbps it took
+	// four times the Wi-Fi time of the default for nothing. "Low latency" was off on the PC this is made
+	// for since 2026-12-05, and Windows' Wi-Fi scans it stops cut the sound for 100 to 300 ms each.
+	if(config_int("tune_v", 0, 0, 9) < 1)
+	{
+		CHIAKI_LOGI(&g.log, "Settings set to the recommended ones once: sound only %d to %d kbps, low latency %s",
+				s->ao_kbps, s->ao_kbps > 500 ? 500 : s->ao_kbps, s->wifi_opt ? "stays on" : "on");
+		if(s->ao_kbps > 500)
+			s->ao_kbps = 500;
+		s->wifi_opt = 1;
+		config_set_int("ao_kbps", s->ao_kbps);
+		config_set_int("wifi_opt", s->wifi_opt);
+		config_set_int("tune_v", 1);
+	}
 	s->autostart_audio = config_int("autostart_audio", 1, 0, 1);
 	s->win_start = win_start_get();
 	s->tray = config_int("tray", 1, 0, 1);

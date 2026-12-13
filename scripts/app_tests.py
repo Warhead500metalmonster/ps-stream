@@ -15,7 +15,7 @@ def data_dir(name, **settings):
     d = os.path.join(work, name)
     shutil.rmtree(d, ignore_errors=True)
     os.makedirs(d)
-    base = {'autostart_audio': 0, 'auto_wake': 0, 'wifi_opt': 0, 'tour_seen': 100}
+    base = {'autostart_audio': 0, 'auto_wake': 0, 'wifi_opt': 0, 'tune_v': 1, 'tour_seen': 100}
     base.update(settings)
     lines = ['[ps5]', 'host=127.0.0.1', 'host_id=000000000000', f'regist_key={KEY}', f'morning={KEY}', '[settings]']
     lines += [f'{k}={v}' for k, v in base.items()]

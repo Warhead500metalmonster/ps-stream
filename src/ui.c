@@ -24,7 +24,7 @@
 // 1852 times in 38 min at 6 Mbps on 2026-12-01, none at 28.5 Mbps. Lowering the quality, as the
 // warning used to suggest, makes it worse, so then the warning offers a higher one.
 #define LOOP_GAPS3 12 // in one warning window of 30 s
-#define LOOP_RAISE_BELOW_KBPS 15000
+#define LOOP_RAISE_BELOW_KBPS 28500
 // A loop that stays through this many windows in a row, though each asked for a fresh picture, gets a
 // new connection. On 2026-12-05 loops ran for 20 minutes and more, and restarting the app ended one at
 // once. At most once in LOOP_RESTART_REST_MS, so a link that loops anyway isn't cut again and again.
