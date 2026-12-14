@@ -149,7 +149,7 @@ def test_hidden_video_lightened():
 
 
 def test_loop_restarted():
-    # A frame loss loop that stays although fresh pictures were asked for gets a new connection
+    # A frame loss loop that stays a minute although a fresh picture was asked for gets a new connection
     fake = FakePS5(hang=1000)
     try:
         d = data_dir('loop', autostart_audio=1, autostart_video=1)
@@ -160,7 +160,7 @@ def test_loop_restarted():
     loops = sum('Frame loss loop: 3 frames missing' in l and 'fresh picture' in l for l in lines)
     at = [i for i, l in enumerate(lines) if 'although fresh pictures were asked for, connecting again' in l]
     again = any('Session started' in l and 'video on' in l for l in lines[at[0]:]) if at else False
-    return loops >= 3 and len(at) == 1 and again, f'{loops} loop windows, restarts {len(at)}, new video connection after {again}'
+    return loops >= 2 and len(at) == 1 and again, f'{loops} loop windows, restarts {len(at)}, new video connection after {again}'
 
 
 def test_no_answer_retried_fast():
@@ -175,9 +175,20 @@ def test_no_answer_retried_fast():
     return fast, f'{fake.requests} requests, quick retry after no answer {fast}'
 
 
+def test_wifi_other_network():
+    # This PC joining another Wi-Fi network is told apart from a channel move, and cleared on coming back
+    d = data_dir('wifi-switch')
+    log = run(d, 15, PSSTREAM_TEST_WIFI_SWITCH='1')
+    moved = 'The router moved its Wi-Fi from channel 5 to 4 just now' in log
+    joined = "joined another network than the PS5's, on channel 1" in log
+    flagged = '[wifi switch] other network flagged 1' in log
+    back = "back on the PS5's network" in log and '[wifi switch] flag after coming back 0' in log
+    return moved and joined and flagged and back, f'channel move {moved}, other network {joined}, flagged {flagged}, cleared {back}'
+
+
 failed = 0
 for test in (test_crash, test_in_use_retried, test_drop_retried, test_hidden_video_lightened, test_loop_restarted,
-             test_no_answer_retried_fast):
+             test_no_answer_retried_fast, test_wifi_other_network):
     ok, detail = test()
     print(f'{"ok  " if ok else "FAIL"} {test.__name__}: {detail}', flush=True)
     failed += not ok

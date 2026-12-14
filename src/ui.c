@@ -27,8 +27,10 @@
 #define LOOP_RAISE_BELOW_KBPS 28500
 // A loop that stays through this many windows in a row, though each asked for a fresh picture, gets a
 // new connection. On 2026-12-05 loops ran for 20 minutes and more, and restarting the app ended one at
-// once. At most once in LOOP_RESTART_REST_MS, so a link that loops anyway isn't cut again and again.
-#define LOOP_RESTART_WINDOWS 3
+// once. The fresh picture never ended one (3 loops of 2026-12-12 and 12-13), and the new connection
+// ended both of 2026-12-13, so it comes after one try, a minute in. At most once in LOOP_RESTART_REST_MS,
+// so a link that loops anyway isn't cut again and again.
+#define LOOP_RESTART_WINDOWS 2
 #define LOOP_RESTART_REST_MS 600000
 // The PC downloading this much on top of the stream, with the PC to modem link weak too, is what made
 // the sound break up on 2026-12-12: 16 to 20 Mbps down on the PC's 2.4 GHz Wi-Fi, ping to the modem
@@ -2979,7 +2981,26 @@ static DWORD WINAPI test_drop_main(void *arg)
 	return 0;
 }
 
-// A frame loss loop through three warning windows in a row
+// This PC's Wi-Fi joins another network mid-session, then comes back, as the Wi-Fi of 2026-12-14 00:34
+static DWORD WINAPI test_wifi_switch_main(void *arg)
+{
+	(void)arg;
+	Sleep(1500);
+	static const DOT11_MAC_ADDRESS home_ap = { 0xac, 0x12, 0x8e, 0xd2, 0xc6, 0x80 }, other_ap = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
+	DOT11_SSID home = { 4, "Home" }, other = { 5, "Other" };
+	g.connected = 1;
+	wifi_note_channel(home_ap, &home, 5, true);
+	wifi_note_channel(home_ap, &home, 4, true);
+	g.connected = 0;
+	wifi_note_channel(other_ap, &other, 1, false);
+	CHIAKI_LOGI(&g.log, "[wifi switch] other network flagged %d", g.wifi_other_net_at != 0);
+	wifi_note_channel(home_ap, &home, 4, false);
+	CHIAKI_LOGI(&g.log, "[wifi switch] flag after coming back %d", g.wifi_other_net_at != 0);
+	PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
+	return 0;
+}
+
+// A frame loss loop through LOOP_RESTART_WINDOWS warning windows in a row
 static DWORD WINAPI test_loop_restart_main(void *arg)
 {
 	(void)arg;
@@ -3151,6 +3172,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	// A connection that drops mid-game, as when the router moves its Wi-Fi channel
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_DROP", NULL, 0))
 		CloseHandle(CreateThread(NULL, 0, test_drop_main, NULL, 0, NULL));
+	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_WIFI_SWITCH", NULL, 0))
+		CloseHandle(CreateThread(NULL, 0, test_wifi_switch_main, NULL, 0, NULL));
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_LOOP_RESTART", NULL, 0))
 		CloseHandle(CreateThread(NULL, 0, test_loop_restart_main, NULL, 0, NULL));
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_HIDE_DROPS", NULL, 0))

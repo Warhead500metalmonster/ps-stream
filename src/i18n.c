@@ -201,6 +201,7 @@ static const wchar_t *const english[][2] = {
 	{ L"Yeni ayarlarla yeniden bağlanıyor...", L"Reconnecting with new settings..." },
 	{ L"Ses kesiliyordu, sadece sesle yeniden bağlanıyor...", L"Sound kept breaking up, connecting again with sound only..." },
 	{ L"Görüntü takılıyordu, yeniden bağlanıyor...", L"The picture kept skipping, connecting again..." },
+	{ L"Bilgisayar başka bir Wi-Fi ağına geçti, PS5'e oradan ulaşılamıyor. Windows'un Wi-Fi menüsünden PS5'in olduğu ağa bağlan", L"This PC joined another Wi-Fi network, where the PS5 can't be reached. Connect to the PS5's network from the Windows Wi-Fi menu" },
 	{ L"Görüntü takılıyor: bu bilgisayar şu an internetten bir şey indiriyor (%.0f Mbps) ve Wi-Fi'ı oyunla paylaşıyor. İndirmeyi veya güncellemeyi durdurmak düzeltir", L"The picture skips: this PC is downloading something right now (%.0f Mbps) and shares the Wi-Fi with the game. Pausing the download or update fixes it" },
 	{ L"Ses kesiliyor: bu bilgisayar şu an internetten bir şey indiriyor (%.0f Mbps) ve Wi-Fi'ı oyunla paylaşıyor. İndirmeyi veya güncellemeyi durdurmak düzeltir", L"The sound breaks up: this PC is downloading something right now (%.0f Mbps) and shares the Wi-Fi with the game. Pausing the download or update fixes it" },
 	{ L"Bilgisayar internetten bir şey indiriyor, oyun takılıyor", L"The PC is downloading something, the game stutters" },

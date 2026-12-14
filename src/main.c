@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.21"
+#define APP_VERSION "1.3.22"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -254,6 +254,7 @@ static struct {
 	volatile LONG wifi_channel; // 0 when unknown or not on Wi-Fi
 	volatile LONG wifi_signal; // percent; WIFI_UNKNOWN when not measured, WIFI_NONE with no Wi-Fi connected
 	volatile LONG wifi_moved_at; // GetTickCount when the router moved its Wi-Fi to another channel mid-session, 0 for never
+	volatile LONG wifi_other_net_at; // GetTickCount when this PC joined another Wi-Fi network, 0 for never
 	volatile LONG ended, connected, fatal, audio_reopen;
 	ChiakiQuitReason quit_reason;
 
@@ -2355,6 +2356,7 @@ static bool quit_reason_refused_stream(ChiakiQuitReason reason)
 #define WIFI_UNKNOWN -1
 #define WIFI_NONE -2
 #define WIFI_REFRESH_MS 10000
+#define WIFI_OTHER_NET_RECENT_MS 600000
 
 static void config_read(const wchar_t *section, const char *key, char *buf, DWORD size);
 static void config_write(const wchar_t *section, const char *key, const char *value);
@@ -2363,10 +2365,24 @@ static void config_write(const wchar_t *section, const char *key, const char *va
 // on it loses the connection for a few seconds up to a minute. That looks exactly like an app choking
 // the internet, so the log says when it happens. The last channel is kept, so a move while the app
 // was closed shows too. live: seen during a session, so it explains a dropout happening now.
-static void wifi_note_channel(const DOT11_MAC_ADDRESS bssid, ULONG channel, bool live)
+static void wifi_note_channel(const DOT11_MAC_ADDRESS bssid, const DOT11_SSID *ssid, ULONG channel, bool live)
 {
 	if(!channel)
 		return;
+	// The network a session ran on is the PS5's. Its name stays in memory only, so the log doesn't carry it.
+	static char home[DOT11_SSID_MAX_LENGTH + 1];
+	char name[DOT11_SSID_MAX_LENGTH + 1] = "";
+	ULONG name_len = ssid->uSSIDLength < DOT11_SSID_MAX_LENGTH ? ssid->uSSIDLength : DOT11_SSID_MAX_LENGTH;
+	memcpy(name, ssid->ucSSID, name_len);
+	name[name_len] = 0;
+	if(live && g.connected)
+		strcpy(home, name);
+	bool other_net = home[0] && strcmp(home, name) != 0;
+	if(!other_net && g.wifi_other_net_at)
+	{
+		InterlockedExchange(&g.wifi_other_net_at, 0);
+		CHIAKI_LOGI(&g.log, "This PC's Wi-Fi is back on the PS5's network");
+	}
 	char ap[16], seen[32], before[32] = "";
 	snprintf(ap, sizeof(ap), "%02x%02x%02x%02x%02x%02x", bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]);
 	snprintf(seen, sizeof(seen), "%s/%lu", ap, channel);
@@ -2374,10 +2390,21 @@ static void wifi_note_channel(const DOT11_MAC_ADDRESS bssid, ULONG channel, bool
 	if(strcmp(before, seen) == 0)
 		return;
 	config_write(L"wifi", "router", seen);
-	// Another router or access point is a different network, not a move
+	// Another router or access point is a different network, not a move. On 2026-12-14 00:34 this PC
+	// went from channel 5 at 144 Mbps to channel 1 at 72 Mbps and the PS5 was out of reach for 4 minutes,
+	// and nothing in the log said which.
 	size_t ap_len = strlen(ap);
 	if(strncmp(before, ap, ap_len) != 0 || before[ap_len] != '/')
+	{
+		if(other_net && !g.wifi_other_net_at)
+		{
+			CHIAKI_LOGW(&g.log, "This PC's Wi-Fi joined another network than the PS5's, on channel %lu", channel);
+			InterlockedExchange(&g.wifi_other_net_at, (LONG)(GetTickCount() | 1));
+		}
+		else if(before[0] && !other_net)
+			CHIAKI_LOGI(&g.log, "This PC's Wi-Fi moved to another access point%s, on channel %lu", home[0] ? " of the PS5's network" : "", channel);
 		return;
+	}
 	if(live)
 	{
 		InterlockedExchange(&g.wifi_moved_at, (LONG)(GetTickCount() | 1));
@@ -2410,7 +2437,7 @@ static void wifi_read_link(void)
 		if(WlanQueryInterface(g.wlan, id, wlan_intf_opcode_channel_number, NULL, &size, (void **)&channel, NULL) == ERROR_SUCCESS && channel)
 			channel_number = (LONG)*channel;
 		if(link && channel)
-			wifi_note_channel(link->wlanAssociationAttributes.dot11Bssid, *channel, true);
+			wifi_note_channel(link->wlanAssociationAttributes.dot11Bssid, &link->wlanAssociationAttributes.dot11Ssid, *channel, true);
 		if(link)
 			WlanFreeMemory(link);
 		if(channel)
@@ -2474,7 +2501,7 @@ static void wifi_tune(bool on)
 		if(have_link)
 			g.wifi_signal = (LONG)link->wlanAssociationAttributes.wlanSignalQuality;
 		if(have_link && have_channel)
-			wifi_note_channel(link->wlanAssociationAttributes.dot11Bssid, *channel, false);
+			wifi_note_channel(link->wlanAssociationAttributes.dot11Bssid, &link->wlanAssociationAttributes.dot11Ssid, *channel, false);
 		if(have_link)
 			CHIAKI_LOGI(&g.log, "Wi-Fi link: signal %lu%%, receive %lu Mbps, send %lu Mbps, channel %lu",
 					link->wlanAssociationAttributes.wlanSignalQuality, link->wlanAssociationAttributes.ulRxRate / 1000,
@@ -2983,6 +3010,8 @@ static DWORD WINAPI worker_main(void *arg)
 					DWORD waited = GetTickCount() - trying_since;
 					if(g.ps5_standby)
 						set_status(s.auto_wake && may_wake ? L"PS5 uyanıyor..." : L"PS5 uyku modunda. Uyandırabilir veya PS5'i açabilirsin");
+					else if(g.wifi_other_net_at && GetTickCount() - (DWORD)g.wifi_other_net_at < WIFI_OTHER_NET_RECENT_MS)
+						set_status(L"Bilgisayar başka bir Wi-Fi ağına geçti, PS5'e oradan ulaşılamıyor. Windows'un Wi-Fi menüsünden PS5'in olduğu ağa bağlan");
 					else
 						set_status(waited < RETRY_FAST_WINDOW_MS ? L"PS5'e bağlanılıyor..." : L"PS5'e ulaşılamıyor. Açık mı? Denemeye devam ediyorum");
 					waiting = true;
