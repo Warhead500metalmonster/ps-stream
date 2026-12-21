@@ -40,6 +40,9 @@ field() { awk -v p="$1" -v f="$2" '/^Name/ {n = $3} n == p && index($0, f) == 1 
 	echo "nanopb, https://github.com/nanopb/nanopb - License: Zlib"
 	echo "Jerasure, https://github.com/ceph/jerasure - License: BSD-3-Clause"
 	echo "GF-Complete, https://github.com/ceph/gf-complete - License: BSD-3-Clause"
+	echo "FSR upscaling, written after AMD FidelityFX Super Resolution 1.0, https://github.com/GPUOpen-Effects/FidelityFX-FSR"
+	echo "  License: MIT"
+	sed -n '/^\/\/ Copyright (c) 2021 Advanced/,/^\/\/ OUT OF OR/{s/^\/\/ /    /;p}' "$SRC/src/fsr.c"
 	echo
 	echo "Libraries in the dist folder"
 	echo "----------------------------"

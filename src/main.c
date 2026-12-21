@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.23"
+#define APP_VERSION "1.3.24"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -202,10 +202,15 @@ static const Resolution resolutions[] = {
 typedef struct {
 	int res, fps, kbps, h265, hw;
 	int ao_kbps; // audio only always asks for 360p, the least the PS5 accepts
+	int framegen; // draw a made picture between every two
+	int upscale; // UPSCALE_*
 	int volume, buffer_ms, loss_pct, reconnect, no_controller, wifi_opt, autostart_audio, win_start, tray, auto_wake, gamepad;
 	int hotkey_audio, hotkey_video, hotkey_mute; // HKM_GETHOTKEY format
 	char device[256]; // empty is the system default
 } Settings;
+
+// How the picture is enlarged to the window
+enum { UPSCALE_PLAIN, UPSCALE_FSR, UPSCALE_RTX };
 
 typedef struct {
 	int res, fps, kbps, h265;
@@ -288,8 +293,12 @@ static struct {
 	volatile LONG restart_wanted; // the UI asks for a new connection, as for a frame loss loop that stays
 	volatile LONG rumble_ms; // how long the last rumble lasts unless a newer one replaces it
 	volatile LONG damaged_held; // smeared pictures not shown, the last whole one kept up instead
-	volatile LONG test_shown, test_shown_close;
-	unsigned video_stream_fps; // frames a second the PS5 was asked for, to space pictures out // demo test: new pictures drawn, and drawn too soon to be seen
+	double test_gap_sum, test_gap_sq; // demo test: time between pictures drawn
+	int test_gap_n;
+	volatile LONG test_shown, test_shown_close; // demo test: new pictures drawn, and drawn too soon to be seen
+	unsigned video_stream_fps; // frames a second the PS5 was asked for, to space pictures out
+	volatile LONG video_made_fps10; // made pictures a second drawn between the PS5's own
+	UINT gpu_vendor; // PCI vendor of the graphics card that decodes video
 	volatile LONG haptics_logged; // the first DualSense vibration of a session was logged
 	CRITICAL_SECTION pad_lock, sdl_lock;
 	wchar_t pad_name[64];
@@ -789,6 +798,9 @@ static void frame_available_cb(ChiakiFfmpegDecoder *decoder, void *user)
 static int config_int(const char *key, int fallback, int min, int max);
 static void config_set_int(const char *key, int value);
 
+#include "framegen.c"
+#include "fsr.c"
+
 // Hardware-decoded frames stay on the graphics card: its video processor converts and scales them
 // straight into the window. Copying each frame down to memory and back up cost about 4.5 ms at 1080p.
 #define GPU_VIEWS 32
@@ -813,7 +825,15 @@ typedef struct {
 	int crop_w, crop_h;
 	bool crop_failed;
 	UINT vendor; // PCI vendor of the GPU the decoder runs on
-	bool vsr_logged;
+	int vsr_logged; // width it was logged for
+	int upscale, prepared_upscale; // wanted, and what the processor was set up for
+	// With FSR the processor only turns the picture into RGB at its own size, and FSR draws it
+	Fsr fsr;
+	bool fsr_open, fsr_failed, by_fsr;
+	ID3D11Texture2D *rgb;
+	ID3D11ShaderResourceView *rgb_in;
+	ID3D11RenderTargetView *target;
+	RECT dest;
 } GpuView;
 
 static void gpu_views_clear(GpuView *v)
@@ -826,8 +846,25 @@ static void gpu_views_clear(GpuView *v)
 	v->crop_in = NULL;
 }
 
+static void gpu_target_clear(GpuView *v)
+{
+	bool drew = v->target != NULL;
+	FG_RELEASE(v->target);
+	FG_RELEASE(v->rgb_in);
+	FG_RELEASE(v->rgb);
+	// The window's buffer can't change size while the card still holds on to the old one
+	if(drew)
+	{
+		ID3D11DeviceContext_ClearState(v->hw->device_context);
+		ID3D11DeviceContext_Flush(v->hw->device_context);
+	}
+}
+
 static void gpu_close(GpuView *v)
 {
+	gpu_target_clear(v);
+	if(v->fsr_open)
+		fsr_close(&v->fsr);
 	gpu_views_clear(v);
 	if(v->crop)
 		ID3D11Texture2D_Release(v->crop);
@@ -925,7 +962,7 @@ static RECT gpu_fit(int src_w, int src_h, int out_w, int out_h)
 // settings, and the driver leaves the picture as it was on cards that don't have it.
 static void gpu_super_resolution(GpuView *v, int src_w, int src_h, int dest_w, int dest_h)
 {
-	if(v->vendor != VENDOR_NVIDIA)
+	if(v->vendor != VENDOR_NVIDIA || v->upscale != UPSCALE_RTX)
 		return;
 #ifdef PSSTREAM_TEST
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_NO_VSR", NULL, 0))
@@ -935,9 +972,9 @@ static void gpu_super_resolution(GpuView *v, int src_w, int src_h, int dest_w, i
 	static const GUID nvidia_ppe = { 0xd43ce1b3, 0x1f4b, 0x48ac, { 0xba, 0xee, 0xc3, 0xc2, 0x53, 0x75, 0xe6, 0xf7 } };
 	struct { UINT version, method, enable; } vsr = { 1, 2, 1 };
 	HRESULT hr = ID3D11VideoContext_VideoProcessorSetStreamExtension(v->vctx, v->vp, 0, &nvidia_ppe, sizeof(vsr), &vsr);
-	if(!v->vsr_logged)
+	if(v->vsr_logged != dest_w)
 	{
-		v->vsr_logged = true;
+		v->vsr_logged = dest_w;
 		CHIAKI_LOGI(&g.log, "NVIDIA RTX Video Super Resolution for %dx%d drawn at %dx%d: %s (0x%08lx)",
 				src_w, src_h, dest_w, dest_h, SUCCEEDED(hr) ? "on" : "not available", (unsigned long)hr);
 	}
@@ -946,8 +983,23 @@ static void gpu_super_resolution(GpuView *v, int src_w, int src_h, int dest_w, i
 // Must be called with the device lock held
 static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 {
-	if(f->width != v->src_w || f->height != v->src_h || out_w != v->out_w || out_h != v->out_h || !v->vp)
+	if(f->width != v->src_w || f->height != v->src_h || out_w != v->out_w || out_h != v->out_h || !v->vp || v->upscale != v->prepared_upscale)
 	{
+		v->prepared_upscale = v->upscale;
+		v->dest = gpu_fit(f->width, f->height, out_w, out_h);
+		// FSR only enlarges
+		v->by_fsr = v->upscale == UPSCALE_FSR && !v->fsr_failed && v->dest.right - v->dest.left > f->width;
+		if(v->by_fsr && !v->fsr_open)
+		{
+			v->fsr_open = fsr_open(&v->fsr, v->hw->device, v->hw->device_context);
+			v->by_fsr = v->fsr_open;
+			v->fsr_failed = !v->fsr_open;
+			if(v->fsr_failed)
+				CHIAKI_LOGW(&g.log, "FSR isn't available: %s", v->fsr.error);
+		}
+		if(v->by_fsr)
+			CHIAKI_LOGI(&g.log, "FSR draws %dx%d at %ldx%ld", f->width, f->height, v->dest.right - v->dest.left, v->dest.bottom - v->dest.top);
+		gpu_target_clear(v);
 		if(v->vp)
 			ID3D11VideoProcessor_Release(v->vp);
 		if(v->vpe)
@@ -962,8 +1014,8 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 		desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
 		desc.InputWidth = f->width;
 		desc.InputHeight = f->height;
-		desc.OutputWidth = out_w;
-		desc.OutputHeight = out_h;
+		desc.OutputWidth = v->by_fsr ? f->width : out_w;
+		desc.OutputHeight = v->by_fsr ? f->height : out_h;
 		desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 		if(FAILED(ID3D11VideoDevice_CreateVideoProcessorEnumerator(v->vdev, &desc, &v->vpe))
 			|| FAILED(ID3D11VideoDevice_CreateVideoProcessor(v->vdev, v->vpe, 0, &v->vp)))
@@ -982,9 +1034,10 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 		// was scaled in too and showed as a black band along the bottom.
 		RECT src = { 0, 0, f->width, f->height };
 		ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src);
-		RECT dest = gpu_fit(f->width, f->height, out_w, out_h);
+		RECT dest = v->by_fsr ? src : v->dest;
 		ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &dest);
-		gpu_super_resolution(v, f->width, f->height, dest.right - dest.left, dest.bottom - dest.top);
+		if(!v->by_fsr)
+			gpu_super_resolution(v, f->width, f->height, dest.right - dest.left, dest.bottom - dest.top);
 		v->src_w = f->width;
 		v->src_h = f->height;
 	}
@@ -995,8 +1048,20 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 		ID3D11Texture2D *back = NULL;
 		if(FAILED(IDXGISwapChain_GetBuffer(v->swap, 0, &IID_ID3D11Texture2D, (void **)&back)))
 			return false;
+		HRESULT hr = S_OK;
+		if(v->by_fsr)
+		{
+			D3D11_TEXTURE2D_DESC rd = { .Width = (UINT)f->width, .Height = (UINT)f->height, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+				.SampleDesc = { 1, 0 }, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE };
+			hr = ID3D11Device_CreateRenderTargetView(v->hw->device, (ID3D11Resource *)back, NULL, &v->target);
+			if(SUCCEEDED(hr))
+				hr = ID3D11Device_CreateTexture2D(v->hw->device, &rd, NULL, &v->rgb);
+			if(SUCCEEDED(hr))
+				hr = ID3D11Device_CreateShaderResourceView(v->hw->device, (ID3D11Resource *)v->rgb, NULL, &v->rgb_in);
+		}
 		D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc = { .ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D };
-		HRESULT hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(v->vdev, (ID3D11Resource *)back, v->vpe, &desc, &v->out);
+		if(SUCCEEDED(hr))
+			hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(v->vdev, (ID3D11Resource *)(v->by_fsr ? v->rgb : back), v->vpe, &desc, &v->out);
 		ID3D11Texture2D_Release(back);
 		if(FAILED(hr))
 			return false;
@@ -1103,7 +1168,8 @@ static ID3D11VideoProcessorInputView *gpu_visible(GpuView *v, const AVFrame *f, 
 	return v->crop_in;
 }
 
-static bool gpu_draw(GpuView *v, const AVFrame *f)
+// Draws frame f, or with `made` the picture made between f and the one after it
+static bool gpu_draw(GpuView *v, const AVFrame *f, ID3D11Texture2D *made)
 {
 #ifdef PSSTREAM_TEST
 	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_GPU_FAIL", NULL, 0))
@@ -1115,13 +1181,21 @@ static bool gpu_draw(GpuView *v, const AVFrame *f)
 		return true; // minimized, nothing to draw into
 	v->hw->lock(v->hw->lock_ctx);
 	bool ok = gpu_prepare(v, f, client.right, client.bottom);
-	ID3D11VideoProcessorInputView *in = ok ? gpu_visible(v, f, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]) : NULL;
-	if(ok && !in)
+	if(!ok && v->by_fsr)
+	{
+		CHIAKI_LOGW(&g.log, "FSR couldn't be set up, enlarging the picture without it");
+		v->fsr_failed = true;
+		v->prepared_upscale = -1;
+		ok = gpu_prepare(v, f, client.right, client.bottom);
+	}
+	ID3D11VideoProcessorInputView *in = ok && made ? gpu_input(v, made, 0) : ok ? gpu_visible(v, f, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]) : NULL;
+	if(ok && !in && !made)
 		in = gpu_input(v, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]);
 	if(in)
 	{
 		D3D11_VIDEO_PROCESSOR_STREAM stream = { .Enable = TRUE, .pInputSurface = in };
 		ok = SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out, 0, 1, &stream))
+			&& (!v->by_fsr || fsr_draw(&v->fsr, v->rgb_in, f->width, f->height, v->target, v->dest))
 			&& SUCCEEDED(IDXGISwapChain_Present(v->swap, 0, 0));
 	}
 	v->hw->unlock(v->hw->lock_ctx);
@@ -1267,6 +1341,21 @@ static double now_ms(void)
 	return t.QuadPart * 1000.0 / freq.QuadPart;
 }
 
+// A made picture is only worth drawing if the screen can show it: 60 a second on a 60 Hz screen
+static bool screen_fast_enough(HWND hwnd, double stream_fps)
+{
+	MONITORINFOEXW mi = { .cbSize = sizeof(mi) };
+	DEVMODEW mode = { .dmSize = sizeof(mode) };
+	if(!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&mi) || !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode))
+		return true;
+	return mode.dmDisplayFrequency <= 1 || mode.dmDisplayFrequency >= stream_fps * 1.6; // 0 and 1 mean "the default"
+}
+
+// The graphics card may take this share of the time between two of the PS5's pictures
+#define FG_GPU_SHARE 0.3
+// After a longer gap than this many pictures the two around it have too little to do with each other
+#define FG_GAP_PICTURES 2.5
+
 static DWORD WINAPI video_thread_main(void *arg)
 {
 	(void)arg;
@@ -1328,6 +1417,11 @@ static DWORD WINAPI video_thread_main(void *arg)
 	double show_at = 0; // when the next queued picture may be drawn
 	double frame_ms = 1000.0 / (g.video_stream_fps ? g.video_stream_fps : 30);
 	bool window_shown = !g.test_hidden;
+	FrameGen fg;
+	bool fg_open = false, fg_failed = false, fg_screen = true, fg_said = false;
+	ID3D11Texture2D *made = NULL; // on screen between `before` and `last`, until real_at
+	double real_at = 0, popped_at = 0, fg_screen_at = -1e9;
+	int stat_made = 0;
 	while((renderer || on_gpu) && !g.video_stop)
 	{
 		// Frames going in with no picture coming out: ask the PS5 for a fresh picture to start from,
@@ -1366,11 +1460,29 @@ static DWORD WINAPI video_thread_main(void *arg)
 				SDL_HideWindow(window);
 			CHIAKI_LOGI(&g.log, "Video window %s", show_window ? "shown" : "hidden");
 		}
+		Settings look = settings_get();
+		if(on_gpu && gpu.upscale != look.upscale)
+		{
+			gpu.upscale = look.upscale;
+			dirty = true;
+		}
+		if(look.framegen && now_ms() - fg_screen_at > 2000)
+		{
+			fg_screen_at = now_ms();
+			fg_screen = !video_hwnd || screen_fast_enough(video_hwnd, 1000 / frame_ms);
+		}
+		bool generate = look.framegen && on_gpu && !fg_failed && fg_screen && g.want_video;
+		if(generate != fg_said)
+		{
+			fg_said = generate;
+			CHIAKI_LOGI(&g.log, "Frame generation %s", generate ? "on: a made picture between every two" : !look.framegen ? "off"
+				: !fg_screen ? "off: this screen can't show twice the pictures" : "off for now");
+		}
 		SDL_Event e;
 		int wait_ms = 100;
-		if(queue_n)
+		if(queue_n || made)
 		{
-			double left = show_at - now_ms();
+			double left = (made && (!queue_n || real_at < show_at) ? real_at : show_at) - now_ms();
 			wait_ms = left <= 0 ? 0 : left >= 100 ? 100 : (int)left + 1;
 		}
 		if(SDL_WaitEventTimeout(&e, wait_ms))
@@ -1447,7 +1559,13 @@ static DWORD WINAPI video_thread_main(void *arg)
 				queue[queue_n++] = f;
 			}
 		}
-		if(queue_n && now_ms() >= show_at)
+		// The PS5's own picture follows the made one half a picture later
+		if(made && now_ms() >= real_at)
+		{
+			made = NULL;
+			dirty = true;
+		}
+		if(queue_n && now_ms() >= show_at && !made)
 		{
 			AVFrame *f = queue[0];
 			memmove(queue, queue + 1, (VIDEO_QUEUE_MAX - 1) * sizeof(queue[0]));
@@ -1460,6 +1578,10 @@ static DWORD WINAPI video_thread_main(void *arg)
 				// Not a frame the GPU path can take, so SDL draws from here on
 				CHIAKI_LOGW(&g.log, "Video frame not on the GPU, drawing it with SDL instead");
 				av_frame_free(&last);
+				made = NULL;
+				if(fg_open)
+					framegen_close(&fg);
+				fg_open = false;
 				gpu_close(&gpu);
 				on_gpu = false;
 				renderer = SDL_CreateRenderer(window, -1, 0);
@@ -1477,6 +1599,41 @@ static DWORD WINAPI video_thread_main(void *arg)
 					AVCodecContext *cc = g.decoder.codec_context;
 					if(cc)
 						CHIAKI_LOGI(&g.log, "Video stream: %s, coded %dx%d, shown %dx%d", cc->codec ? cc->codec->name : "?", cc->coded_width, cc->coded_height, cc->width, cc->height);
+				}
+				double popped = now_ms(), since = popped - popped_at;
+				popped_at = popped;
+				if(generate && !fg_open)
+				{
+					gpu.hw->lock(gpu.hw->lock_ctx);
+					fg_open = framegen_open(&fg, gpu.hw->device, gpu.hw->device_context);
+					gpu.hw->unlock(gpu.hw->lock_ctx);
+					fg_failed = !fg_open;
+				}
+				if(generate && fg_open)
+				{
+					gpu.hw->lock(gpu.hw->lock_ctx);
+					if(!framegen_push(&fg, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1], f->width, f->height))
+						fg_failed = true;
+					else if(last && since < frame_ms * FG_GAP_PICTURES)
+						made = framegen_make(&fg);
+					gpu.hw->unlock(gpu.hw->lock_ctx);
+					if(fg.made_n > 60 && fg.gpu_ms > frame_ms * FG_GPU_SHARE)
+					{
+						snprintf(fg.error, sizeof(fg.error), "this graphics card takes %.1f ms for each picture", fg.gpu_ms);
+						fg_failed = true;
+						made = NULL;
+					}
+					real_at = popped + (show_at - popped) * 0.5 / (queue_n ? VIDEO_PACE_BEHIND_SHARE : VIDEO_PACE_SHARE);
+					if(real_at > show_at)
+						real_at = show_at;
+					stat_made += made != NULL;
+				}
+				else if(fg_open)
+					framegen_forget(&fg);
+				if(fg_failed && generate)
+				{
+					CHIAKI_LOGW(&g.log, "Frame generation stopped: %s", fg.error);
+					set_status(L"2x kare bu ekran kartında çalışmıyor, görüntü eskisi gibi devam ediyor");
 				}
 				av_frame_free(&last);
 				last = f;
@@ -1526,20 +1683,32 @@ static DWORD WINAPI video_thread_main(void *arg)
 #ifdef PSSTREAM_TEST
 			static double shown_at;
 			static AVFrame *shown;
-			if(last && last != shown)
+			static ID3D11Texture2D *shown_made;
+			if(last && (last != shown || made != shown_made))
 			{
 				InterlockedIncrement(&g.test_shown);
 				if(t0 - shown_at < 12)
 					InterlockedIncrement(&g.test_shown_close);
+				if(shown_at && t0 - shown_at < 200)
+				{
+					g.test_gap_sum += t0 - shown_at;
+					g.test_gap_sq += (t0 - shown_at) * (t0 - shown_at);
+					g.test_gap_n++;
+				}
 				shown_at = t0;
+				shown_made = made;
 				shown = last;
 			}
 #endif
-			if(last && !gpu_draw(&gpu, last))
+			if(last && !gpu_draw(&gpu, last, made))
 			{
 				// Some drivers can't run the video processor; a black window would be worse than the copy
 				CHIAKI_LOGW(&g.log, "Drawing video on the GPU failed, drawing it with SDL instead");
 				av_frame_free(&last);
+				made = NULL;
+				if(fg_open)
+					framegen_close(&fg);
+				fg_open = false;
 				gpu_close(&gpu);
 				on_gpu = false;
 				renderer = SDL_CreateRenderer(window, -1, 0);
@@ -1587,6 +1756,7 @@ static DWORD WINAPI video_thread_main(void *arg)
 		{
 			double fps = stat_frames * 1000.0 / (now_ms() - stat_start);
 			g.video_fps10 = (LONG)(fps * 10);
+			g.video_made_fps10 = (LONG)(stat_made * 10000.0 / (now_ms() - stat_start));
 			InterlockedExchangeAdd(&g.video_lost_total, stat_lost);
 			InterlockedExchangeAdd(&g.video_frames_total, stat_frames);
 			g.sess_mbps_sum += g.session.stream_connection.measured_bitrate;
@@ -1594,10 +1764,14 @@ static DWORD WINAPI video_thread_main(void *arg)
 			if(stat_lost || ++stat_windows >= STATS_LOG_EVERY)
 			{
 				stat_windows = 0;
-				CHIAKI_LOGI(&g.log, "Video stats: %.1f fps, lost %d, packet loss peak %.0f%%, %.1f Mbps, per frame ms: pull %.1f, copy %.1f, upload %.1f, present %.1f",
+				char extra[80] = "";
+				if(stat_made)
+					snprintf(extra, sizeof(extra), ", %.1f made pictures a second in %.1f ms each", g.video_made_fps10 / 10.0, fg.gpu_ms);
+				CHIAKI_LOGI(&g.log, "Video stats: %.1f fps, lost %d, packet loss peak %.0f%%, %.1f Mbps, per frame ms: pull %.1f, copy %.1f, upload %.1f, present %.1f%s",
 						fps, stat_lost, stat_loss * 100, g.session.stream_connection.measured_bitrate,
-						stat_pull / stat_frames, stat_copy / stat_frames, stat_upload / stat_frames, stat_present / stat_frames);
+						stat_pull / stat_frames, stat_copy / stat_frames, stat_upload / stat_frames, stat_present / stat_frames, extra);
 			}
+			stat_made = 0;
 			stat_pull = stat_copy = stat_upload = stat_present = 0;
 			stat_frames = stat_lost = 0;
 			stat_loss = 0;
@@ -1608,6 +1782,8 @@ static DWORD WINAPI video_thread_main(void *arg)
 		av_frame_free(&queue[--queue_n]);
 	av_frame_free(&sw_frame);
 	av_frame_free(&last);
+	if(fg_open)
+		framegen_close(&fg);
 	if(on_gpu)
 		gpu_close(&gpu);
 	if(texture)
@@ -2233,6 +2409,7 @@ static bool session_start(bool video, const Settings *s, bool safe)
 	g.audio_only = !video;
 	g.audio_rx_at = 0;
 	g.video_fps10 = 0;
+	g.video_made_fps10 = 0;
 	g.video_lost_total = 0;
 	g.video_frames_total = 0;
 	g.sess_gap_max = 0;
@@ -3189,6 +3366,20 @@ static bool hevc_hw_supported(void)
 	return ok;
 }
 
+// The first card, which is the one FFmpeg decodes on
+static UINT gpu_vendor(void)
+{
+	IDXGIFactory *factory = NULL;
+	IDXGIAdapter *adapter = NULL;
+	DXGI_ADAPTER_DESC desc = { 0 };
+	if(SUCCEEDED(CreateDXGIFactory(&IID_IDXGIFactory, (void **)&factory)) && SUCCEEDED(IDXGIFactory_EnumAdapters(factory, 0, &adapter))
+		&& FAILED(IDXGIAdapter_GetDesc(adapter, &desc)))
+		desc.VendorId = 0;
+	FG_RELEASE(adapter);
+	FG_RELEASE(factory);
+	return desc.VendorId;
+}
+
 static bool preset_is(const Preset *p, const Settings *s)
 {
 	return p->kbps && p->res == s->res && p->fps == s->fps && p->kbps == s->kbps && p->h265 == s->h265;
@@ -3240,6 +3431,12 @@ static void config_load(void)
 	s->h265 = config_int("h265", p->h265, 0, 1);
 	s->hw = config_int("hw", 1, 0, 1);
 	g.hevc_hw = s->hw && hevc_hw_supported();
+	g.gpu_vendor = gpu_vendor();
+	s->framegen = config_int("framegen", 0, 0, 1);
+	// RTX Video Super Resolution was always on where there is one, before there was a choice
+	s->upscale = config_int("upscale", g.gpu_vendor == VENDOR_NVIDIA ? UPSCALE_RTX : UPSCALE_PLAIN, UPSCALE_PLAIN, UPSCALE_RTX);
+	if(s->upscale == UPSCALE_RTX && g.gpu_vendor != VENDOR_NVIDIA)
+		s->upscale = UPSCALE_FSR;
 	CHIAKI_LOGI(&g.log, "H.265 hardware decoding %s", g.hevc_hw ? "available, presets use it" : "not available, presets use H.264");
 	presets_follow_codec(s);
 	s->ao_kbps = config_int("ao_kbps", 500, 100, 2000);
@@ -3302,6 +3499,8 @@ static void config_save_settings(const Settings *s)
 	config_set_int("kbps", s->kbps);
 	config_set_int("h265", s->h265);
 	config_set_int("hw", s->hw);
+	config_set_int("framegen", s->framegen);
+	config_set_int("upscale", s->upscale);
 	config_set_int("ao_kbps", s->ao_kbps);
 	config_set_int("volume", s->volume);
 	config_set_int("buffer_ms", s->buffer_ms);

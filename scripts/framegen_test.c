@@ -1,0 +1,191 @@
+// Measures frame generation (src/framegen.c) without a PS5: every second picture of a 60 a second clip is
+// left out, made again from the two around it, and compared with the real one. Holding the older picture,
+// which is what a screen shows without it, and simply blending the two are measured beside it.
+// Usage: framegen_test <width> <height> <raw nv12 clip> [output nv12] [warp]
+// Without a clip it draws its own scenes, and fails if a made picture isn't clearly closer than those two.
+#define COBJMACROS
+#define INITGUID
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "../src/framegen.c"
+
+static int W = 1280, H = 720;
+static ID3D11Device *dev;
+static ID3D11DeviceContext *ctx;
+static ID3D11Texture2D *upload, *readback;
+
+static double psnr(const uint8_t *a, const uint8_t *b, size_t n)
+{
+	double s = 0;
+	for(size_t i = 0; i < n; i++)
+		s += (double)(a[i] - b[i]) * (a[i] - b[i]);
+	return s ? 10 * log10(255.0 * 255.0 * n / s) : 99;
+}
+
+static void read_nv12(ID3D11Texture2D *t, uint8_t *out)
+{
+	D3D11_MAPPED_SUBRESOURCE m;
+	ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)readback, (ID3D11Resource *)t);
+	if(FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)readback, 0, D3D11_MAP_READ, 0, &m)))
+		exit(2);
+	for(int y = 0; y < H * 3 / 2; y++)
+		memcpy(out + (size_t)y * W, (uint8_t *)m.pData + (size_t)y * m.RowPitch, W);
+	ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)readback, 0);
+}
+
+static uint32_t hash(int x, int y, int s)
+{
+	uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + (uint32_t)s * 2246822519u;
+	h = (h ^ (h >> 13)) * 1274126177u;
+	return h ^ (h >> 16);
+}
+
+static double noise(double x, double y, int s)
+{
+	int xi = (int)floor(x), yi = (int)floor(y);
+	double fx = x - xi, fy = y - yi, v[4];
+	fx = fx * fx * (3 - 2 * fx);
+	fy = fy * fy * (3 - 2 * fy);
+	for(int i = 0; i < 4; i++)
+		v[i] = (hash(xi + (i & 1), yi + (i >> 1), s) & 0xffff) / 65535.0;
+	return (v[0] * (1 - fx) + v[1] * fx) * (1 - fy) + (v[2] * (1 - fx) + v[3] * fx) * fy;
+}
+
+static double ground(double x, double y, int s) { return noise(x / 90, y / 90, s) * 0.5 + noise(x / 17, y / 17, s + 1) * 0.3 + noise(x / 5, y / 5, s + 2) * 0.2; }
+
+// A textured background that moves, two things in front moving their own way, and a map that stands still
+static void scene(uint8_t *f, int kind, double t)
+{
+	double bx = kind == 0 ? t * 6 : kind == 1 ? t * 26 : kind == 2 ? 0 : t * 4, by = kind == 0 ? t * 1.5 : kind == 1 ? t * 3 : 0;
+	double zoom = kind == 3 ? 1 + t * 0.006 : 1;
+	for(int y = 0; y < H; y++)
+		for(int x = 0; x < W; x++)
+		{
+			double px = (x - W / 2) / zoom + W / 2 + bx, py = (y - H / 2) / zoom + H / 2 + by, v = 0.15 + 0.7 * ground(px, py, 7);
+			double cx = W * 0.3 + t * 9, cy = H * 0.5 + 40 * sin(t * 0.12);
+			if((x - cx) * (x - cx) + (y - cy) * (y - cy) < 110 * 110)
+				v = 0.1 + 0.8 * ground(x - cx, y - cy, 31);
+			double rx = W * 0.8 - t * 7;
+			if(x > rx && x < rx + 150 && y > H * 0.55 && y < H * 0.9)
+				v = 0.05 + 0.6 * ground(x - rx, y, 57);
+			if(x > 40 && x < 260 && y > H - 220 && y < H - 40)
+				v = ((x / 12 + y / 12) & 1) ? 0.85 : 0.2;
+			f[(size_t)y * W + x] = (uint8_t)(16 + 219 * v);
+		}
+	uint8_t *c = f + (size_t)W * H;
+	for(int y = 0; y < H / 2; y++)
+		for(int x = 0; x < W / 2; x++)
+		{
+			int l = f[(size_t)(y * 2) * W + x * 2];
+			c[(size_t)y * W + x * 2] = (uint8_t)(150 - l / 5);
+			c[(size_t)y * W + x * 2 + 1] = (uint8_t)(110 + l / 6);
+		}
+}
+
+typedef struct { double made, held, mixed, worst; int n; } Score;
+
+static bool measure(FrameGen *fg, FILE *clip, int kind, int pictures, FILE *out, Score *s)
+{
+	size_t n = (size_t)W * H * 3 / 2;
+	uint8_t *p[3], *made = malloc(n), *mix = malloc(n);
+	for(int i = 0; i < 3; i++)
+		p[i] = malloc(n);
+	memset(s, 0, sizeof(*s));
+	s->worst = 99;
+	framegen_forget(fg);
+	bool ok = true;
+	for(int i = 0; i < pictures; i++)
+	{
+		uint8_t *f = p[i % 3];
+		if(clip ? fread(f, 1, n, clip) != n : (scene(f, kind, i), false))
+			break;
+		if(i & 1)
+			continue;
+		ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)upload, 0, NULL, f, W, 0);
+		if(!(ok = framegen_push(fg, upload, 0, W, H)))
+			break;
+		ID3D11Texture2D *t = framegen_make(fg);
+		if(!t)
+			continue;
+		read_nv12(t, made);
+		const uint8_t *a = p[(i + 1) % 3], *real = p[(i + 2) % 3];
+		for(size_t k = 0; k < n; k++)
+			mix[k] = (uint8_t)((a[k] + f[k] + 1) / 2);
+		double m = psnr(made, real, (size_t)W * H);
+		s->made += m;
+		s->held += psnr(a, real, (size_t)W * H);
+		s->mixed += psnr(mix, real, (size_t)W * H);
+		if(m < s->worst)
+			s->worst = m;
+		s->n++;
+		if(out)
+			fwrite(a, 1, n, out), fwrite(made, 1, n, out);
+	}
+	for(int i = 0; i < 3; i++)
+		free(p[i]);
+	free(made);
+	free(mix);
+	if(!ok || !s->n)
+	{
+		printf("FAIL frame generation: %s\n", fg->error[0] ? fg->error : "no pictures");
+		return false;
+	}
+	s->made /= s->n;
+	s->held /= s->n;
+	s->mixed /= s->n;
+	return true;
+}
+
+int main(int argc, char **argv)
+{
+	bool warp = argc > 1 && strcmp(argv[argc - 1], "warp") == 0;
+	argc -= warp;
+	if(argc > 2)
+		W = atoi(argv[1]), H = atoi(argv[2]);
+	if(FAILED(D3D11CreateDevice(NULL, warp ? D3D_DRIVER_TYPE_WARP : D3D_DRIVER_TYPE_HARDWARE, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &dev, NULL, &ctx)))
+		return printf("FAIL no graphics device\n"), 1;
+	D3D11_TEXTURE2D_DESC td = { .Width = W, .Height = H, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_NV12, .SampleDesc = { 1, 0 }, .BindFlags = D3D11_BIND_SHADER_RESOURCE };
+	if(FAILED(ID3D11Device_CreateTexture2D(dev, &td, NULL, &upload)))
+		return printf("FAIL no NV12 textures\n"), 1;
+	td.Usage = D3D11_USAGE_STAGING;
+	td.BindFlags = 0;
+	td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+	if(FAILED(ID3D11Device_CreateTexture2D(dev, &td, NULL, &readback)))
+		return printf("FAIL no readable NV12 textures\n"), 1;
+	FrameGen fg;
+	if(!framegen_open(&fg, dev, ctx))
+		return printf("FAIL %s\n", fg.error), 1;
+	int bad = 0;
+	Score s;
+	if(argc > 3)
+	{
+		FILE *clip = fopen(argv[3], "rb"), *out = argc > 4 ? fopen(argv[4], "wb") : NULL;
+		if(!clip || !measure(&fg, clip, 0, 100000, out, &s))
+			return 1;
+		printf("%d pictures: made %.2f dB (worst %.2f), held %.2f, blended %.2f, %.2f ms on the card\n", s.n, s.made, s.worst, s.held, s.mixed, fg.gpu_ms);
+		if(out)
+			fclose(out);
+	}
+	else
+	{
+		static const char *const names[] = { "slow pan", "fast turn", "still view", "driving forward" };
+		for(int k = 0; k < 4; k++)
+		{
+			FILE *out = getenv("KEEP") ? fopen(names[k], "wb") : NULL;
+			bool ok = measure(&fg, NULL, k, warp ? 7 : 25, out, &s) && s.made > s.held + 3 && s.made > s.mixed + 3;
+			printf("%s %s: made %.2f dB (worst %.2f), held %.2f, blended %.2f, %.2f ms on the card\n", ok ? "ok  " : "FAIL", names[k], s.made, s.worst, s.held, s.mixed, fg.gpu_ms);
+			bad += !ok;
+			if(out)
+				fclose(out);
+		}
+	}
+	framegen_close(&fg);
+	return bad != 0;
+}

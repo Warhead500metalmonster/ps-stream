@@ -79,7 +79,7 @@
 #define ICON_STEP_CODE L"\uE8D7"
 
 enum { UI_NONE, UI_NAV0, UI_NAV1, UI_NAV2, UI_AUDIO, UI_VIDEO, UI_MUTE, UI_LOWER, UI_HK_MUTE, UI_DETAILS, UI_ADVANCED, UI_SIMPLE, UI_APPLY, UI_FIND, UI_LOGIN, UI_ACCOUNT_CLEAR, UI_PAIR, UI_REPAIR,
-	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_CONTROLLER, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON,
+	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_CONTROLLER, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2,
 	UI_PRESET0 = 46, UI_RES0 = 52, UI_FPS0 = 60, UI_CODEC0 = 65, UI_LANG0 = 80, UI_MAX = 96 };
 
 static struct {
@@ -808,6 +808,31 @@ static void page_play(void)
 	bitrate_text(rate, 32, s.kbps);
 	swprintf(info, 128, L"%dp  ·  %d FPS  ·  %ls  ·  %ls", resolutions[s.res].height, s.fps, rate, s.h265 ? L"H.265" : L"H.264");
 	card_info(vx + 22, cy + 146, cw - 44, info, COLOR(95, 0, 0, 0));
+	// Both only change how this PC draws the picture, so they work at once and never reconnect
+	bool rtx = g.gpu_vendor == VENDOR_NVIDIA, look_changed = false;
+	text(L"2x kare", ui.semi, vx + 22, vy, 90, 28, C_TEXT, 0, 1);
+	if(switch_toggle(UI_FRAMEGEN, vx + 112, vy + 1, s.framegen != 0))
+	{
+		s.framegen = !s.framegen;
+		look_changed = true;
+	}
+	if(mouse_in(vx + 22, vy, 140, 28))
+		ui.tip = L"Ekran kartı her iki kare arasına bir kare üretir: 30 FPS 60 gibi akar. Görüntüyü yaklaşık 17 ms geciktirir.";
+	text(rtx ? L"AI büyütme" : L"FSR büyütme", ui.semi, vx + 200, vy, 130, 28, C_TEXT, 0, 1);
+	if(switch_toggle(UI_UPSCALE, vx + cw - 68, vy + 1, s.upscale != UPSCALE_PLAIN))
+	{
+		s.upscale = s.upscale != UPSCALE_PLAIN ? UPSCALE_PLAIN : rtx ? UPSCALE_RTX : UPSCALE_FSR;
+		look_changed = true;
+	}
+	if(mouse_in(vx + 200, vy, cw - 222, 28))
+		ui.tip = rtx ? L"NVIDIA RTX yapay zekâsı görüntüyü pencereye büyütürken netleştirir. FSR için: Gelişmiş ayarlar."
+			: L"AMD FSR görüntüyü pencereye büyütürken kenarları netleştirir.";
+	if(look_changed)
+	{
+		ui.draft.framegen = s.framegen;
+		ui.draft.upscale = s.upscale;
+		settings_commit(&s);
+	}
 
 	// Built from the presets, which depend on whether this PC decodes H.265
 	wchar_t subs[PRESET_COUNT][40];
@@ -879,7 +904,7 @@ static void page_play(void)
 		if(g.want_audio)
 			swprintf(audio, 64, tr(L"%d ms tampon, %ld kesinti"), g.audio_target_ms, (long)g.audio_dropouts);
 		if(g.want_video && g.video_fps10)
-			swprintf(video, 64, tr(L"%ld FPS, %ld kayıp"), (long)((g.video_fps10 + 5) / 10), (long)g.video_lost_total);
+			swprintf(video, 64, tr(L"%ld FPS, %ld kayıp"), (long)((g.video_fps10 + g.video_made_fps10 + 5) / 10), (long)g.video_lost_total);
 		if(signal >= 0)
 			swprintf(wifi, 48, tr(L"%%%ld, %ls GHz"), (long)signal, channel >= 1 && channel <= 14 ? L"2.4" : L"5");
 		else if(signal == WIFI_NONE)
@@ -921,7 +946,7 @@ static void switch_row(int id, const wchar_t *label, const wchar_t *tip, float x
 static bool settings_dirty(const Settings *a, const Settings *b)
 {
 	return a->res != b->res || a->fps != b->fps || a->kbps != b->kbps || a->h265 != b->h265 || a->hw != b->hw
-		|| a->ao_kbps != b->ao_kbps || a->loss_pct != b->loss_pct
+		|| a->framegen != b->framegen || a->upscale != b->upscale || a->ao_kbps != b->ao_kbps || a->loss_pct != b->loss_pct
 		|| a->no_controller != b->no_controller || a->wifi_opt != b->wifi_opt || a->autostart_audio != b->autostart_audio
 		|| a->win_start != b->win_start || a->tray != b->tray || a->auto_wake != b->auto_wake || a->gamepad != b->gamepad
 		|| a->reconnect != b->reconnect || a->hotkey_audio != b->hotkey_audio || a->hotkey_video != b->hotkey_video || a->hotkey_mute != b->hotkey_mute
@@ -1064,6 +1089,11 @@ static void page_settings(void)
 	row_label(L"Donanımla çöz", L"Görüntüyü ekran kartı çözer, işlemci rahatlar. Açık kalması önerilir.", x, y, pw - 40);
 	if(switch_toggle(UI_HW, cx, y + 2, d->hw != 0))
 		d->hw = !d->hw;
+	switch_row(UI_FRAMEGEN, L"2x kare", L"Ekran kartı her iki kare arasına bir kare üretir: 30 FPS 60 gibi akar. Görüntüyü yaklaşık 17 ms geciktirir.", cx + 76, y, cw - 76, &d->framegen);
+	y += 42;
+	static const wchar_t *const upscale_names[] = { L"Kapalı", L"FSR", L"RTX AI" };
+	row_label(L"Büyütme", L"Görüntü pencereye büyütülürken netleşir. RTX AI yalnızca NVIDIA RTX kartlarda çalışır, FSR hepsinde.", x, y, pw - 40);
+	chips_row(UI_UPSCALE0, upscale_names, g.gpu_vendor == VENDOR_NVIDIA ? 3 : 2, &d->upscale, cx, y, cw);
 	y += 50;
 	heading(L"SADECE SES MODU", x, y);
 	y += 30;
@@ -2808,6 +2838,28 @@ static DWORD WINAPI demo_main(void *arg)
 				Sleep(300);
 				CHIAKI_LOGI(&g.log, "Demo at frame %d: video window %s", count, IsWindowVisible(FindWindowW(NULL, tr(L"PS Stream - Görüntü"))) ? "visible" : "not visible");
 			}
+			// Every way of drawing in turn, while the window changes size
+			char looks[8] = "";
+			GetEnvironmentVariableA("PSSTREAM_TEST_LOOKS", looks, sizeof(looks)); // f 2x, s FSR, S always FSR, r RTX, w window size, d as if dragged
+			if(looks[0] && count % 10 == 5)
+			{
+				int step = count / 10, up = step / 2 % 3;
+				EnterCriticalSection(&g.lock);
+				g.settings.framegen = strchr(looks, 'f') && step % 2;
+				g.settings.upscale = (up == UPSCALE_FSR && strchr(looks, 's')) || (up == UPSCALE_RTX && strchr(looks, 'r')) ? up
+					: strchr(looks, 'S') ? UPSCALE_FSR : UPSCALE_PLAIN;
+				LeaveCriticalSection(&g.lock);
+				// Its own window, as other test copies may be running
+				HWND video = NULL;
+				DWORD owner = 0;
+				while((video = FindWindowExW(NULL, video, NULL, tr(L"PS Stream - Görüntü"))) && GetWindowThreadProcessId(video, &owner) && owner != GetCurrentProcessId())
+					;
+				if(video && strchr(looks, 'd'))
+					for(int i = 0; i < 12; i++, Sleep(8))
+						SetWindowPos(video, NULL, 0, 0, 900 + (step * 37 + i * 16) % 600, 560 + (step * 23 + i * 9) % 340, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+				if(video && strchr(looks, 'w') && step % 3 == 0)
+					SetWindowPos(video, NULL, 0, 0, 700 + step % 5 * 220, 500 + step % 7 * 90, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+			}
 			if(++count == 45 && GetEnvironmentVariableA("PSSTREAM_TEST_SHOT", shot, sizeof(shot)))
 				g.test_video_shot = shot;
 			if(!burst)
@@ -2828,6 +2880,8 @@ static DWORD WINAPI demo_main(void *arg)
 	}
 	CHIAKI_LOGI(&g.log, "Demo finished, frames fed: %d, queued audio bytes: %u", count, SDL_GetQueuedAudioSize(g.audio_dev));
 	CHIAKI_LOGI(&g.log, "Demo pictures shown: %ld, of them within 12 ms of the one before: %ld", (long)g.test_shown, (long)g.test_shown_close);
+	double gap = g.test_gap_n ? g.test_gap_sum / g.test_gap_n : 0;
+	CHIAKI_LOGI(&g.log, "Demo time between pictures: %.1f ms on average, off by %.1f ms", gap, g.test_gap_n ? sqrt(fabs(g.test_gap_sq / g.test_gap_n - gap * gap)) : 0);
 	CHIAKI_LOGI(&g.log, "Demo damaged pictures held back: %ld", (long)g.damaged_held);
 	Sleep(300);
 	video_stop();
