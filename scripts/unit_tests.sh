@@ -4,6 +4,7 @@
 # test no longer fits the patched send buffer).
 # Usage, in an MSYS2 MINGW64 shell after a build: scripts/unit_tests.sh <build dir> <chiaki-ng dir>
 set -euo pipefail
+SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 BUILD="$(cd "$1" && pwd)"
 CHIAKI="$(cd "$2" && pwd)"
 OUT="$BUILD/unit"
@@ -31,3 +32,8 @@ gcc "$OUT"/obj/*.o "$BUILD/chiaki/lib/libchiaki.a" "$BUILD/chiaki/third-party/na
 	"$BUILD/chiaki/third-party/libjerasure.a" "$BUILD/chiaki/third-party/libgf_complete.a" \
 	-lcrypto -lcurl -lminiupnpc -levent -ljson-c -lopus -lavcodec -lavutil -lws2_32 -liphlpapi -lbcrypt -o "$OUT/chiaki-unit.exe"
 "$OUT/chiaki-unit.exe"
+
+# What the video receiver reports in a frame loss loop. The test includes the patched videoreceiver.c itself.
+cp "$SCRIPTS/video_loop_test.c" "$T/"
+gcc -O1 -DPB_C99_STATIC_ASSERT $INC "$T/video_loop_test.c" -o "$OUT/video-loop-test.exe"
+"$OUT/video-loop-test.exe"

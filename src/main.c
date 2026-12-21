@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.22"
+#define APP_VERSION "1.3.23"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -145,8 +145,9 @@
 #define AUDIO_QUIET_PEAK 1000
 #define RECONNECT_MS 1500
 // The PS5 sends sound a hundred times a second, silence included. Nothing at all for this long means
-// it dropped the stream without saying so, and only a new connection brings it back.
-#define STALL_MS 15000
+// it dropped the stream without saying so, and only a new connection brings it back. Of all silences from
+// 2026-11-27 to 12-22 the longest that ended by itself took 7.9 s; the 7 that reached 15 s never did.
+#define STALL_MS 10000
 #define AUDIO_REOPEN_MS 2000
 #define IN_USE_QUIET_MS 15000
 // The PS5 frees Remote Play 6 to 8 s after our own last connection. Asking every second instead of
@@ -2812,7 +2813,8 @@ static DWORD WINAPI worker_main(void *arg)
 
 		if(running)
 		{
-			if(g.connected && GetTickCount() - g.last_rx > STALL_MS && !g.ended)
+			// Signed, as something can arrive between reading the two times
+			if(g.connected && (LONG)(GetTickCount() - g.last_rx) > STALL_MS && !g.ended)
 			{
 				CHIAKI_LOGI(&g.log, "Nothing from the PS5 for %d s, connecting again", STALL_MS / 1000);
 				g.quit_reason = CHIAKI_QUIT_REASON_STREAM_CONNECTION_UNKNOWN;
