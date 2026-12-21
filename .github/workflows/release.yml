@@ -37,8 +37,7 @@ jobs:
             git make
             mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-curl mingw-w64-x86_64-json-c mingw-w64-x86_64-libevent mingw-w64-x86_64-miniupnpc
-            mingw-w64-x86_64-openssl mingw-w64-x86_64-opus mingw-w64-x86_64-protobuf mingw-w64-x86_64-python
-            mingw-w64-x86_64-python-protobuf mingw-w64-x86_64-ffmpeg mingw-w64-x86_64-speexdsp
+            mingw-w64-x86_64-openssl mingw-w64-x86_64-opus mingw-w64-x86_64-python mingw-w64-x86_64-ffmpeg mingw-w64-x86_64-speexdsp
 
       # MSYS2 now gives sdl2-compat for SDL2: an SDL2.dll that loads SDL3.dll at run time. That build of
       # v0.1.39 showed "Failed loading SDL3 library" and never started. The app is made and tested with
@@ -48,6 +47,16 @@ jobs:
           pacman -Rdd --noconfirm mingw-w64-x86_64-sdl2-compat 2>/dev/null || true
           pacman -U --noconfirm https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64-SDL2-2.32.10-1-any.pkg.tar.zst
           pacman -Qi mingw-w64-x86_64-SDL2 | grep -E '^(Name|Version)'
+
+      # MSYS2 dropped these from its MINGW64 package list on 2026-12-18, which stopped every build. Only the
+      # build uses them, to generate code from .proto files. The last versions come from MSYS2's own
+      # repository, like SDL2 above.
+      - name: Install protobuf
+        run: |
+          repo=https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64
+          pacman -U --noconfirm --needed "$repo-abseil-cpp-20260817.0-1-any.pkg.tar.zst" \
+            "$repo-protobuf-36.2-2-any.pkg.tar.zst" "$repo-python-protobuf-7.36.2-1-any.pkg.tar.zst"
+          protoc --version
 
       - name: Check the version
         id: version
