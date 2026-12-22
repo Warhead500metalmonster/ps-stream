@@ -4,7 +4,8 @@
 
 <p align="center">
   A PS5 Remote Play client for Windows that lets you turn audio and video on and off separately.<br>
-  Play on your TV and hear the game on your PC, or stream it to Discord.
+  Play on your TV and hear the game on your PC, stream it to Discord, or play on the PC itself<br>
+  with AI upscaling, up to 4x frames and the DualSense's adaptive triggers.
 </p>
 
 <p align="center">
@@ -22,20 +23,34 @@
   &nbsp;·&nbsp; <a href="#legal">Legal</a>
 </p>
 
-![PS Stream with audio on](docs/play.png)
+![The Play page, with the live graph open](docs/play.png)
 
 ## Why
 
 If you play on a TV and use Discord on your PC, the usual way to get game audio on the PC is to run a full Remote Play client. That wastes CPU and Wi-Fi on a video you never watch. PS Stream can skip the video.
 
+And when you do want the picture, it is made for the Wi-Fi people really have: it asks for little, repairs what gets lost, and lets your graphics card make up for the rest.
+
 ## Features
+
+| | |
+|---|---|
+| 🎧 **Sound only** | Hear the game on the PC with the smallest stream the PS5 can send |
+| 🖥️ **Video** | 360p to 1080p 60, in H.264 or H.265, with a window to share on Discord |
+| ✨ **AI upscaling** | RTX Video Super Resolution on NVIDIA RTX, the app's own network on every other card |
+| 🎞️ **2x, 3x and 4x frames** | A 30 FPS game moves like 60, 90 or 120, with no extra Wi-Fi |
+| 🎮 **Gamepads** | Xbox and others, and the DualSense with adaptive triggers, haptics and its light |
+| 📶 **Weak Wi-Fi** | Built for 2.4 GHz: evens out gaps, repairs lost frames, tells you where the problem is |
+| 🔄 **Updates itself** | From GitHub, checked against the checksum, never in the middle of a game |
+
+### In detail
 
 - **Audio-only mode.** Video isn't decoded, and the PS5 is asked for the smallest stream.
 - **Video on demand.** Turn video on when you want to stream to Discord, and pick the "PS Stream - Video" window there. Press `F11` in that window, or maximize it, for full screen. In a session that started with video, turning video off only hides the window while the sound plays on, so turning it back on is instant. If the sound keeps breaking up while the video is hidden, the app connects again with sound only, which is much lighter on the Wi-Fi. Turning video on after starting with sound only reconnects, which takes about 8 seconds because the PS5 needs that long to let go of the old connection. The app opens the way you left it, so starting with video doesn't cost that wait.
 - **Simple by default.** Two big buttons, an **Audio only** choice, and five quality presets from 360p at 3 Mbps to 1080p 60 FPS at 50 Mbps. To set resolution, frame rate, bitrate and codec yourself, use **Custom** or **Advanced settings**.
 - **Less data for the same picture.** Where your graphics card decodes H.265, every preset uses it, which also lets the picture recover from a lost frame without stopping. The presets are **Lowest** 360p at 3 Mbps, **Low** 540p at 8 Mbps, **Balanced** 720p at 28.5 Mbps, **High** 1080p at 30 Mbps and **Highest** 1080p 60 at 50 Mbps. The bitrate is a cap: the PS5 sends far less, 2 to 8 Mbps at Balanced. A high cap leaves the PS5 room for the frame that repairs a lost one. Below about 6 Mbps it has no room, and the picture falls into a loop of lost frames. On a PC without H.265 decoding, the presets stay H.264.
 - **More frames.** The graphics card makes one, two or three frames between every two, so a 30 FPS game moves like 60, 90 or 120 on the PC, as far as the screen's Hz allow. It costs no Wi-Fi, as the PS5 sends the same as before, and delays the picture by 17 to 25 ms. Turn it on with **2x frames** on the main page, and choose 3x or 4x in advanced settings. It works on any graphics card with DirectX 11 and does less, or stops, if the card can't keep up.
-- **AI upscaling.** On NVIDIA RTX cards the picture is enlarged with the AI of RTX Video Super Resolution, when "RTX video enhancement" is on in the NVIDIA settings. Every other card with DirectX 11 can use the app's own small network, trained on compressed pictures. AMD's FSR 1.0 is there too, as the lightest. Advanced settings let you choose. DLSS, FSR 2 and FSR 3 can't work on a stream, as they need data from inside the game.
+- **AI upscaling.** On NVIDIA RTX cards the picture is enlarged with the AI of RTX Video Super Resolution, when "RTX video enhancement" is on in the NVIDIA settings. Every other card with DirectX 11 can use the app's own small network, trained on compressed pictures. AMD's FSR 1.0 is there too, as the lightest. Advanced settings let you choose. DLSS, FSR 2 and FSR 3 are made to run inside a game, with data a stream doesn't carry. PS Stream uses only what the makers publish, never leaked DLSS files.
 - **Sharpness.** A slider on the main page makes edges stand out, on top of either upscaling or without it.
 - **Auto quality.** With it on, a bad connection makes the next one start a step lower, and a smooth one a step higher. It never changes during a game, as that would mean connecting again.
 - **Live graph.** The main page shows frames a second and lost frames over the last two minutes.
@@ -46,7 +61,8 @@ If you play on a TV and use Discord on your PC, the usual way to get game audio 
 - **Connects by itself.** Checks for the PS5 about once a second and connects as soon as it answers. If the PS5 is in rest mode, the app sends it a wake-up signal. You can turn that off with **Wake PS5** in Settings. It also finds the console again if the router gives it a new address.
 - **Runs in the background.** Minimizes to the tray, can start with Windows, remembers where its windows were, and opening it a second time shows the running copy.
 - **Global hotkeys.** `Ctrl+Alt+F9` for audio, `Ctrl+Alt+F10` for video and `Ctrl+Alt+F8` to mute. You can change them.
-- **Play with any gamepad on your PC.** Turn on **Gamepad on PC** in Settings to play with an Xbox, DirectInput or other pad plugged into your PC. Pads SDL doesn't recognize use a common layout, so some buttons may differ. Back + Start is the PS button, and Back + Y is the touchpad.
+- **Play with any gamepad on your PC.** Turn on **Gamepad on PC** in Settings to play with a DualSense, Xbox, DirectInput or other pad connected to your PC. Pads SDL doesn't recognize use a common layout, so some buttons may differ. On pads without them, Back + Start is the PS button, and Back + Y is the touchpad.
+- **The DualSense feels like on the PS5.** The adaptive triggers follow the game, its light takes the game's colour, and on a USB cable the haptics work as they do on the console. On Bluetooth they become plain vibration. The app says when the battery runs low.
 - **Instant mute.** Mute with the speaker icon or the hotkey. The connection stays open, so sound comes right back.
 - **Connection warnings.** The app tells you when Wi-Fi can't keep up and offers to lower the video quality. In the tray, it notifies you when the connection drops or returns.
 - **Turkish and English interface.**
@@ -70,7 +86,7 @@ You only pair once. After that, audio starts when you open the app, and you can 
 
 ## Settings
 
-![Settings page](docs/settings.png)
+![Advanced settings](docs/settings.png)
 
 The PS5 address and account ID stay saved until you delete them. To use another account, press **Delete** on the Pairing page, sign in again and pair. Settings, pairing data and a log are stored in `%APPDATA%\PSStream`. The log (`log.txt`) is the first place to look if something goes wrong, and **Open logs** in Settings takes you there. Older logs move to the `eski loglar` folder next to it, about a month of them, and each session ends with a `Session summary` line. If the app crashes, a crash dump goes to the same folder.
 
@@ -93,7 +109,7 @@ Opening the app while it updates does nothing: the update opens it when it's don
 - Windows only.
 - Waking the PS5 needs the console's option to turn on over the network, and hasn't been tested on a real console yet.
 - Local network only.
-- Gamepad support is off by default. Turning it on announces a controller to the PS5, which can drop a DualSense connected to it. With a DualSense, the adaptive triggers work too, and on a USB cable so do its haptics; on Bluetooth the haptics become plain vibration. The touchpad works with fingers and as a button. Gyro isn't supported.
+- Gamepad support is off by default. Turning it on announces a controller to the PS5, which can drop a DualSense connected to it. The touchpad works as a button and tells the game which side was pressed, but swipes on it aren't sent, as a brush of the palm opened maps. Gyro isn't supported.
 - The PS5 sends some video even in audio-only mode, so the network use doesn't reach zero.
 - 360p is the lowest resolution. A PS5 refused 144p when tested.
 - Rates below 2 Mbps are outside what chiaki-ng offers. If the console refuses one, the app falls back to 2 Mbps.

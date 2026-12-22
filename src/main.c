@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.5.0"
+#define APP_VERSION "1.5.1"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -307,6 +307,7 @@ static struct {
 	int sess_mbps_n;
 	char update_tag[32];
 	volatile LONG network_changed, regist_rejected, muted, session_live, rumble_new, rumble_left, rumble_right;
+	volatile LONG pad_light, pad_light_new; // the colour from the PS5, with bit 24 set once there is one
 	volatile LONG restart_wanted; // the UI asks for a new connection, as for a frame loss loop that stays
 	volatile LONG rumble_ms; // how long the last rumble lasts unless a newer one replaces it
 	volatile LONG damaged_held; // smeared pictures not shown, the last whole one kept up instead
@@ -2457,7 +2458,8 @@ static void pad_map_buttons(SDL_GameController *pad, uint32_t *buttons)
 		{ SDL_CONTROLLER_BUTTON_MISC1, CHIAKI_CONTROLLER_BUTTON_SHARE },
 	};
 	for(size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
-		if(SDL_GameControllerGetButton(pad, map[i].from))
+		// On a DualSense that one is the microphone button, which is no Share
+		if(SDL_GameControllerGetButton(pad, map[i].from) && !(map[i].from == SDL_CONTROLLER_BUTTON_MISC1 && SDL_GameControllerGetType(pad) == SDL_CONTROLLER_TYPE_PS5))
 			*buttons |= map[i].to;
 }
 
@@ -2870,23 +2872,20 @@ static bool pad_is_playstation(SDL_GameController *pad)
 	return type == SDL_CONTROLLER_TYPE_PS5 || type == SDL_CONTROLLER_TYPE_PS4;
 }
 
-// Fingers on the touchpad of a DualSense or DualShock 4, for the maps and menus that are swiped. The PS5
-// tells one touch from the next by its number, so each keeps its own until the finger is lifted.
+// Where the fingers are on the touchpad of a DualSense or DualShock 4, for games that ask which side was pressed.
+// Only while it is pressed down: in v1.5.0 a palm or thumb that brushed it was a swipe to the game, which
+// opened its map by itself. The PS5 tells one touch from the next by its number, so each keeps its own
+// until it ends.
 #define TOUCH_W 1920
 #define TOUCH_H 1079
-static void pad_touch(SDL_GameController **pads, ChiakiControllerState *state)
+typedef struct { bool down; float x, y; } PadFinger;
+static void pad_touch_set(const PadFinger *fingers, ChiakiControllerState *state)
 {
 	static int8_t ids[CHIAKI_CONTROLLER_TOUCHES_MAX] = { -1, -1 };
 	static uint8_t next;
-	SDL_GameController *pad = NULL;
-	for(int i = 0; i < PAD_MAX && !pad; i++)
-		if(pads[i] && SDL_GameControllerGetNumTouchpads(pads[i]) > 0)
-			pad = pads[i];
 	for(int i = 0; i < CHIAKI_CONTROLLER_TOUCHES_MAX; i++)
 	{
-		Uint8 down = 0;
-		float x = 0, y = 0;
-		if(!pad || i >= SDL_GameControllerGetNumTouchpadFingers(pad, 0) || SDL_GameControllerGetTouchpadFinger(pad, 0, i, &down, &x, &y, NULL) != 0 || !down)
+		if(!fingers[i].down || !(state->buttons & CHIAKI_CONTROLLER_BUTTON_TOUCHPAD))
 		{
 			ids[i] = -1;
 			continue;
@@ -2897,8 +2896,52 @@ static void pad_touch(SDL_GameController **pads, ChiakiControllerState *state)
 			next = (next + 1) & 0x7f;
 		}
 		state->touches[i].id = ids[i];
-		state->touches[i].x = (uint16_t)(SDL_clamp(x, 0.0f, 1.0f) * TOUCH_W);
-		state->touches[i].y = (uint16_t)(SDL_clamp(y, 0.0f, 1.0f) * TOUCH_H);
+		state->touches[i].x = (uint16_t)(SDL_clamp(fingers[i].x, 0.0f, 1.0f) * TOUCH_W);
+		state->touches[i].y = (uint16_t)(SDL_clamp(fingers[i].y, 0.0f, 1.0f) * TOUCH_H);
+	}
+}
+
+static void pad_touch(SDL_GameController **pads, ChiakiControllerState *state)
+{
+	PadFinger fingers[CHIAKI_CONTROLLER_TOUCHES_MAX] = { 0 };
+	SDL_GameController *pad = NULL;
+	for(int i = 0; i < PAD_MAX && !pad; i++)
+		if(pads[i] && SDL_GameControllerGetNumTouchpads(pads[i]) > 0)
+			pad = pads[i];
+	for(int i = 0; pad && i < CHIAKI_CONTROLLER_TOUCHES_MAX && i < SDL_GameControllerGetNumTouchpadFingers(pad, 0); i++)
+	{
+		Uint8 down = 0;
+		fingers[i].down = SDL_GameControllerGetTouchpadFinger(pad, 0, i, &down, &fingers[i].x, &fingers[i].y, NULL) == 0 && down;
+	}
+	pad_touch_set(fingers, state);
+}
+
+// The colour the game gives the controller's light, and a word when its battery runs low
+static void pad_light_and_battery(SDL_GameController **pads, bool live, bool fresh)
+{
+	static bool was_live;
+	static DWORD looked_at;
+	static SDL_JoystickPowerLevel had[PAD_MAX];
+	bool started = live && !was_live;
+	was_live = live;
+	LONG light = g.pad_light;
+	if((InterlockedExchange(&g.pad_light_new, 0) || started || fresh) && live && light)
+		for(int i = 0; i < PAD_MAX; i++)
+			if(pads[i] && SDL_GameControllerHasLED(pads[i]))
+				SDL_GameControllerSetLED(pads[i], (Uint8)(light >> 16), (Uint8)(light >> 8), (Uint8)light);
+	if(!fresh && GetTickCount() - looked_at < 5000)
+		return;
+	looked_at = GetTickCount();
+	for(int i = 0; i < PAD_MAX; i++)
+	{
+		SDL_JoystickPowerLevel now = pads[i] ? SDL_JoystickCurrentPowerLevel(SDL_GameControllerGetJoystick(pads[i])) : SDL_JOYSTICK_POWER_UNKNOWN;
+		bool low = now == SDL_JOYSTICK_POWER_LOW || now == SDL_JOYSTICK_POWER_EMPTY;
+		if(low && had[i] != SDL_JOYSTICK_POWER_LOW && had[i] != SDL_JOYSTICK_POWER_EMPTY)
+		{
+			CHIAKI_LOGI(&g.log, "The gamepad's battery is low");
+			set_status(L"Gamepad'in pili azaldı, şarja tak");
+		}
+		had[i] = now;
 	}
 }
 
@@ -3050,6 +3093,7 @@ static DWORD WINAPI gamepad_main(void *arg)
 		in_session = in_session || g.test_pad_live;
 #endif
 		ds5_update(pads, in_session, fresh);
+		pad_light_and_battery(pads, in_session, fresh);
 		if(InterlockedExchange(&g.rumble_new, 0))
 			for(int i = 0; i < PAD_MAX; i++)
 				if(pads[i])
@@ -3189,6 +3233,10 @@ static void session_event_cb(ChiakiEvent *event, void *user)
 			g.rumble_right = event->rumble.right;
 			g.rumble_ms = PAD_RUMBLE_MS;
 			g.rumble_new = 1;
+			break;
+		case CHIAKI_EVENT_LED_COLOR:
+			g.pad_light = 1 << 24 | event->led_state[0] << 16 | event->led_state[1] << 8 | event->led_state[2];
+			g.pad_light_new = 1;
 			break;
 		case CHIAKI_EVENT_TRIGGER_EFFECTS:
 			ds5_triggers_set(event->trigger_effects.type_left, event->trigger_effects.left, event->trigger_effects.type_right, event->trigger_effects.right);

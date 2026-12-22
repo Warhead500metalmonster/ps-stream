@@ -3124,7 +3124,7 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 
 // A made-up DualSense takes what the PS5 sends for the triggers and vibration, with no real one and, with
 // SDL_AUDIODRIVER=dummy, no sound. PSSTREAM_TEST_HAPTICS names the sound device to take for its own.
-static struct { volatile LONG sent, rumbles; Uint8 last[47]; } fake_ds5;
+static struct { volatile LONG sent, rumbles, light; Uint8 last[47]; } fake_ds5;
 
 static int SDLCALL fake_ds5_effect(void *user, const void *data, int size)
 {
@@ -3142,6 +3142,13 @@ static int SDLCALL fake_ds5_rumble(void *user, Uint16 low, Uint16 high)
 	(void)user;
 	if(low || high)
 		InterlockedIncrement(&fake_ds5.rumbles);
+	return 0;
+}
+
+static int SDLCALL fake_ds5_light(void *user, Uint8 r, Uint8 green, Uint8 b)
+{
+	(void)user;
+	fake_ds5.light = r << 16 | green << 8 | b;
 	return 0;
 }
 
@@ -3199,6 +3206,7 @@ static DWORD WINAPI ds5_test_main(void *arg)
 	desc.name = "DualSense test";
 	desc.SendEffect = fake_ds5_effect;
 	desc.Rumble = fake_ds5_rumble;
+	desc.SetLED = fake_ds5_light;
 	ds5_check("made-up DualSense", SDL_JoystickAttachVirtualEx(&desc) >= 0);
 	Sleep(1500);
 	ds5_check("nothing sent without a session", fake_ds5.sent == 0);
@@ -3230,6 +3238,32 @@ static DWORD WINAPI ds5_test_main(void *arg)
 	ds5_check("triggers turned off on the PS5", ds5_got(off, off, 0xf0));
 	strength.intensity = Strong;
 	session_event_cb(&strength, NULL);
+
+	ChiakiEvent light = { 0 };
+	light.type = CHIAKI_EVENT_LED_COLOR;
+	light.led_state[0] = 200;
+	light.led_state[2] = 7;
+	session_event_cb(&light, NULL);
+	Sleep(200);
+	ds5_check("the light's colour", fake_ds5.light == 0xc80007);
+
+	// A finger that only rests on or brushes the touchpad says nothing, one that presses it says where
+	ChiakiControllerState st;
+	PadFinger fingers[CHIAKI_CONTROLLER_TOUCHES_MAX] = { { true, 0.25f, 0.5f } };
+	chiaki_controller_state_set_idle(&st);
+	pad_touch_set(fingers, &st);
+	bool brushed = st.touches[0].id >= 0;
+	st.buttons = CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+	pad_touch_set(fingers, &st);
+	int first = st.touches[0].id;
+	bool placed = first >= 0 && st.touches[0].x == 480 && st.touches[1].id < 0;
+	chiaki_controller_state_set_idle(&st);
+	pad_touch_set(fingers, &st);
+	bool ended = st.touches[0].id < 0;
+	st.buttons = CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+	pad_touch_set(fingers, &st);
+	ds5_check("a brushed touchpad is no swipe", !brushed && ended);
+	ds5_check("a pressed touchpad says where", placed && st.touches[0].id >= 0 && st.touches[0].id != first);
 
 	// A second of vibration, then a burst of half a second at once, as after a gap
 	bool device = haptics_dev != 0;
