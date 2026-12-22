@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.4.0"
+#define APP_VERSION "1.4.1"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -116,6 +116,12 @@
 // One step down per this long without a dropout. A step a minute kept a single 625 ms gap on
 // 2026-12-05 as 400 ms of delay for 25 minutes, and the next session started with it too.
 #define AUDIO_TARGET_DECAY_MS 20000
+// But not under the gaps that keep coming. A wired PC and PS5 on 2026-12-22 had 45 to 80 ms ones all the
+// time: the buffer went down to 35 ms between them, and 17 of them got through in 14 minutes. The longest
+// gap of each half minute is kept, and the second longest of those counts, so a single one changes nothing.
+#define AUDIO_HOLD_PART_MS 30000
+#define AUDIO_HOLD_PARTS 8
+#define AUDIO_HOLD_GAP_MAX_MS 100
 // Only a gap that comes again within this long grows the buffer all the way to it, as in GTA 6 where
 // they came every few seconds. A single one grows it a little; on 2026-12-05 one gap took it from 157
 // to 400 ms although the Wi-Fi stayed fine before and after.
@@ -278,6 +284,9 @@ static struct {
 	bool audio_waiting, audio_trimming, audio_only, audio_refill, audio_fast, audio_even;
 	bool hevc_hw; // presets use H.265, see presets_hevc
 	int audio_target_ms;
+	int audio_hold[AUDIO_HOLD_PARTS], audio_hold_part; // the longest gap of each half minute, the last few
+	int audio_hold_ms; // what they call for
+	DWORD audio_hold_at;
 	DWORD audio_last_dropout, connected_at;
 	DWORD audio_dropout_at; // the last dropout, which the buffer shrinking doesn't move
 	bool audio_dropout_again; // the last dropout came within AUDIO_REPEAT_MS of the one before
@@ -696,6 +705,33 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 		backlog_max = AUDIO_VIDEO_BACKLOG_MAX_MS;
 	}
 	bool warming = now - g.audio_first_at < AUDIO_WARMUP_MS;
+	// Longer ones are left to the growing below: holding enough for them all the time would delay the sound
+	if(!warming && gap <= AUDIO_HOLD_GAP_MAX_MS && gap > g.audio_hold[g.audio_hold_part])
+		g.audio_hold[g.audio_hold_part] = (int)gap;
+	if(now - g.audio_hold_at >= AUDIO_HOLD_PART_MS)
+	{
+		int longest = 0, hold = 0;
+		for(int i = 0; i < AUDIO_HOLD_PARTS; i++)
+		{
+			if(g.audio_hold[i] > longest)
+			{
+				hold = longest;
+				longest = g.audio_hold[i];
+			}
+			else if(g.audio_hold[i] > hold)
+				hold = g.audio_hold[i];
+		}
+		g.audio_hold_ms = hold ? hold + AUDIO_TARGET_STEP_MS : 0;
+		g.audio_hold_at = now;
+		g.audio_hold_part = (g.audio_hold_part + 1) % AUDIO_HOLD_PARTS;
+		g.audio_hold[g.audio_hold_part] = 0;
+	}
+	int hold = g.audio_hold_ms < target_max ? g.audio_hold_ms : target_max;
+	if(g.audio_target_ms < hold)
+	{
+		CHIAKI_LOGI(&g.log, "Sound buffer from %d to %d ms, for the gaps that keep coming", g.audio_target_ms, hold);
+		g.audio_target_ms = hold;
+	}
 	int learned = g.audio_target_ms > target_max ? target_max : g.audio_target_ms;
 	int warm = s.buffer_ms < AUDIO_WARMUP_TARGET_MS ? s.buffer_ms : AUDIO_WARMUP_TARGET_MS;
 	int target = warming && warm > learned ? warm : learned;
@@ -754,7 +790,8 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 			CHIAKI_LOGI(&g.log, "Audio dropout after a %ld ms gap, buffer now %d ms%s", (long)gap, g.audio_target_ms, again ? "" : " (first in 2 minutes)");
 		}
 	}
-	else if(now - g.audio_last_dropout > AUDIO_TARGET_DECAY_MS && g.audio_target_ms > AUDIO_TARGET_MIN_MS)
+	else if(now - g.audio_last_dropout > AUDIO_TARGET_DECAY_MS && g.audio_target_ms > AUDIO_TARGET_MIN_MS
+		&& g.audio_target_ms - AUDIO_TARGET_STEP_MS >= hold)
 	{
 		g.audio_target_ms -= AUDIO_TARGET_STEP_MS;
 		g.audio_last_dropout = now;
@@ -1180,7 +1217,19 @@ static bool gpu_open(GpuView *v, SDL_Window *window, AVBufferRef *device)
 		&& SUCCEEDED(IDXGIAdapter_GetParent(adapter, &IID_IDXGIFactory, (void **)&factory));
 	DXGI_ADAPTER_DESC adesc;
 	if(ok && SUCCEEDED(IDXGIAdapter_GetDesc(adapter, &adesc)))
+	{
 		v->vendor = adesc.VendorId;
+		// The others too: with the screen plugged into the motherboard, the card that draws isn't the fast one
+		CHIAKI_LOGI(&g.log, "Graphics card: %ls, %u MB of its own", adesc.Description, (unsigned)(adesc.DedicatedVideoMemory >> 20));
+		IDXGIAdapter *other = NULL;
+		for(UINT i = 0; i < 8 && SUCCEEDED(IDXGIFactory_EnumAdapters(factory, i, &other)); i++)
+		{
+			DXGI_ADAPTER_DESC o;
+			if(SUCCEEDED(IDXGIAdapter_GetDesc(other, &o)) && (o.VendorId != adesc.VendorId || o.DeviceId != adesc.DeviceId) && o.VendorId != 0x1414) // Microsoft's own, drawn by the processor
+				CHIAKI_LOGI(&g.log, "Graphics card not used: %ls, %u MB of its own", o.Description, (unsigned)(o.DedicatedVideoMemory >> 20));
+			IDXGIAdapter_Release(other);
+		}
+	}
 	if(ok && FAILED(ID3D11VideoContext_QueryInterface(v->vctx, &IID_ID3D11VideoContext1, (void **)&v->vctx1)))
 		v->vctx1 = NULL;
 	if(ok)
@@ -1721,6 +1770,11 @@ static bool screen_fast_enough(HWND hwnd, double stream_fps)
 
 // The graphics card may take this share of the time between two of the PS5's pictures
 #define FG_GPU_SHARE 0.3
+// Past that it does the light way, and only past this it stops: the made picture has to be done before the
+// PS5's own follows half a picture later. A card with little to do runs slowly and takes longer than it
+// could, so the time alone says little: an RX 9060 XT took 5.3 ms on 2026-12-22 and was switched off at 5.
+// In between, what reaches the screen decides.
+#define FG_GPU_SHARE_MAX 0.45
 // After a longer gap than this many pictures the two around it have too little to do with each other
 #define FG_GAP_PICTURES 2.5
 #define FG_CAPPED_REST_MS 300000.0
@@ -1791,6 +1845,7 @@ static DWORD WINAPI video_thread_main(void *arg)
 	ID3D11Texture2D *made = NULL; // on screen between `before` and `last`, until real_at
 	double real_at = 0, popped_at = 0, fg_screen_at = -1e9, fg_capped_at = 0;
 	int fg_capped = 0; // stats windows in a row in which next to none were shown
+	int fg_behind = 0; // and in which a slow card left out more than a quarter
 	int stat_made = 0;
 	while((renderer || on_gpu) && !g.video_stop)
 	{
@@ -2000,6 +2055,11 @@ static DWORD WINAPI video_thread_main(void *arg)
 					else if(last && since < frame_ms * FG_GAP_PICTURES && queue_n < 2) // no time for more when behind
 						made = framegen_make(&fg);
 					gpu.hw->unlock(gpu.hw->lock_ctx);
+#ifdef PSSTREAM_TEST
+					char slow[16];
+					if(GetEnvironmentVariableA("PSSTREAM_TEST_FG_MS", slow, sizeof(slow)))
+						fg.gpu_ms = atof(slow);
+#endif
 					if(fg.made_n > 60 && fg.gpu_ms > frame_ms * FG_GPU_SHARE && !fg.light)
 					{
 						CHIAKI_LOGI(&g.log, "Frame generation takes %.1f ms for each picture, going on with the light way", fg.gpu_ms);
@@ -2007,7 +2067,7 @@ static DWORD WINAPI video_thread_main(void *arg)
 						fg.made_n = 0;
 						fg.gpu_ms = 0;
 					}
-					if(fg.made_n > 60 && fg.gpu_ms > frame_ms * FG_GPU_SHARE)
+					if(fg.made_n > 60 && fg.gpu_ms > frame_ms * FG_GPU_SHARE_MAX)
 					{
 						snprintf(fg.error, sizeof(fg.error), "this graphics card takes %.1f ms for each picture", fg.gpu_ms);
 						fg_failed = true;
@@ -2141,6 +2201,14 @@ static DWORD WINAPI video_thread_main(void *arg)
 			// A frame rate limit in the graphics driver does this: 0 of 52 a second were shown on 2026-12-22, with
 			// NVIDIA's "Max Frame Rate" at 60. Making them only cost time then, and pushed real ones out.
 			fg_capped = stat_made > 20 && on_screen * 4 < stat_made ? fg_capped + 1 : 0;
+			fg_behind = stat_made > 20 && fg.light && fg.gpu_ms > frame_ms * FG_GPU_SHARE && on_screen * 4 < stat_made * 3 ? fg_behind + 1 : 0;
+			if(fg_behind >= 2 && fg_capped < 2)
+			{
+				fg_behind = 0;
+				fg_failed = true;
+				CHIAKI_LOGW(&g.log, "Frame generation stopped: %.1f ms for each picture, and only %ld of %d were shown", fg.gpu_ms, (long)on_screen, (int)stat_made);
+				set_status(L"2x kare bu ekran kartında çalışmıyor, görüntü eskisi gibi devam ediyor");
+			}
 			if(fg_capped >= 2)
 			{
 				fg_capped = 0;

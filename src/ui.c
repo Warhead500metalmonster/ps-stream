@@ -3027,7 +3027,8 @@ static DWORD WINAPI demo_main(void *arg)
 // weak Wi-Fi does, or lost for good. Patterns: GTA (2026-11-19 video sessions, every 3 s), START
 // (the audio only start of 2026-11-24 12:02: 171, 157 and 531 ms in the first 7 s), LOSS, and SPIKE
 // (2026-12-05 19:38: a single 625 ms gap on Wi-Fi that was fine before and after), and BAD (2026-12-12
-// 15:28: 10 or so gaps of 200 to 800 ms in every 30 s while the PC downloaded at 20 Mbps).
+// 15:28: 10 or so gaps of 200 to 800 ms in every 30 s while the PC downloaded at 20 Mbps), and WIRED
+// (2026-12-22, both on cable: 30 to 80 ms every few seconds, with quiet moments that let the buffer shrink).
 static DWORD WINAPI audio_gap_test_main(void *arg)
 {
 	(void)arg;
@@ -3057,7 +3058,9 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 	}
 	bool start_pattern = strcmp(pattern, "START") == 0, loss = strcmp(pattern, "LOSS") == 0, spike = strcmp(pattern, "SPIKE") == 0;
 	bool bad_pattern = strcmp(pattern, "BAD") == 0;
-	int seconds = start_pattern ? 20 : 45;
+	static const int wired_gaps[] = { 30, 30, 40, 30, 50, 60, 30, 50, 30, 30, 50, 80 };
+	bool wired = strcmp(pattern, "WIRED") == 0;
+	int seconds = start_pattern ? 20 : wired ? 240 : 45;
 	while(GetTickCount() - start < (DWORD)seconds * 1000 && !g.quit)
 	{
 		bool gap;
@@ -3065,12 +3068,14 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 			gap = piece >= 500 && piece < 563;
 		else if(bad_pattern)
 			gap = piece % 250 >= 250 - bad[(piece / 250) % 6] / 10;
+		else if(wired)
+			gap = piece % 500 >= 500 - wired_gaps[(piece / 500) % 12] / 10;
 		else if(start_pattern)
 			gap = (piece >= 140 && piece < 157) || (piece >= 440 && piece < 456) || (piece >= 640 && piece < 693);
 		else
 			gap = piece % 300 >= 300 - gta[(piece / 300) % 5] / 10;
 		for(int i = 0; i < 480; i++, wave++)
-			tone[i * 2] = tone[i * 2 + 1] = (int16_t)(8000 * sin(wave * 2 * 3.14159265 * 440 / 48000));
+			tone[i * 2] = tone[i * 2 + 1] = (int16_t)((wired && piece % 1000 < 300 ? 500 : 8000) * sin(wave * 2 * 3.14159265 * 440 / 48000));
 		if(gap)
 			held++;
 		else
