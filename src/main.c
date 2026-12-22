@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.5.1"
+#define APP_VERSION "1.6.0"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -214,6 +214,7 @@ typedef struct {
 	int framegen, framegen_last; // how many made pictures to draw between every two, 0 for none, and how many it was when last on
 	int upscale; // UPSCALE_*
 	int sharpen; // 0 to 100, on top of it
+	int vivid; // 0 to 100, depth in light, texture and colour
 	int auto_quality; // pick the next connection's quality from how the last one went
 	int volume, buffer_ms, loss_pct, reconnect, wifi_opt, autostart_audio, win_start, tray, auto_wake, gamepad;
 	int hotkey_audio, hotkey_video, hotkey_mute; // HKM_GETHOTKEY format
@@ -943,6 +944,7 @@ typedef struct {
 	int vsr_logged; // width it was logged for
 	int upscale, prepared_upscale; // wanted, and what the processor was set up for
 	int sharpen, prepared_sharpen;
+	int vivid, prepared_vivid;
 	int rgb_w, rgb_h; // the picture handed to FSR: the stream's size to enlarge, the window's to only sharpen
 	// With FSR the processor only turns the picture into RGB at its own size, and FSR draws it
 	Fsr fsr;
@@ -1337,14 +1339,15 @@ static void gpu_super_resolution(GpuView *v, int src_w, int src_h, int dest_w, i
 // Must be called with the device lock held
 static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 {
-	if(f->width != v->src_w || f->height != v->src_h || out_w != v->out_w || out_h != v->out_h || !v->vp || v->upscale != v->prepared_upscale || !v->sharpen != !v->prepared_sharpen)
+	if(f->width != v->src_w || f->height != v->src_h || out_w != v->out_w || out_h != v->out_h || !v->vp || v->upscale != v->prepared_upscale || !v->sharpen != !v->prepared_sharpen || !v->vivid != !v->prepared_vivid)
 	{
 		v->prepared_sharpen = v->sharpen;
+		v->prepared_vivid = v->vivid;
 		v->prepared_upscale = v->upscale;
 		v->dest = gpu_fit(f->width, f->height, out_w, out_h);
 		// FSR only enlarges, but its sharpening goes on top of the others too when asked for
 		bool enlarge = (v->upscale == UPSCALE_FSR || v->upscale == UPSCALE_AI) && v->dest.right - v->dest.left > f->width;
-		v->by_fsr = (enlarge || v->sharpen) && !v->fsr_failed;
+		v->by_fsr = (enlarge || v->sharpen || v->vivid) && !v->fsr_failed;
 		v->rgb_w = enlarge ? f->width : v->dest.right - v->dest.left;
 		v->rgb_h = enlarge ? f->height : v->dest.bottom - v->dest.top;
 		if(v->by_fsr && !v->fsr_open)
@@ -1608,7 +1611,7 @@ static bool gpu_draw(GpuView *v, const AVFrame *f, ID3D11Texture2D *made, bool f
 	{
 		D3D11_VIDEO_PROCESSOR_STREAM stream = { .Enable = TRUE, .pInputSurface = in };
 		ok = SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, at >= 0 && !v->by_fsr ? v->shared[at].out : v->out, 0, 1, &stream))
-			&& (!v->by_fsr || fsr_draw(&v->fsr, v->rgb_in, v->rgb_w, v->rgb_h, at >= 0 ? v->shared[at].target : v->target, v->dest, sharp, ai));
+			&& (!v->by_fsr || fsr_draw(&v->fsr, v->rgb_in, v->rgb_w, v->rgb_h, at >= 0 ? v->shared[at].target : v->target, v->dest, sharp, v->vivid / 100.0f, ai));
 		if(at >= 0)
 			IDXGIKeyedMutex_ReleaseSync(v->shared[at].turn, 0);
 		else if(ok)
@@ -1921,10 +1924,11 @@ static DWORD WINAPI video_thread_main(void *arg)
 			CHIAKI_LOGI(&g.log, "Video window %s", show_window ? "shown" : "hidden");
 		}
 		Settings look = settings_get();
-		if(on_gpu && (gpu.upscale != look.upscale || gpu.sharpen != look.sharpen))
+		if(on_gpu && (gpu.upscale != look.upscale || gpu.sharpen != look.sharpen || gpu.vivid != look.vivid))
 		{
 			gpu.upscale = look.upscale;
 			gpu.sharpen = look.sharpen;
+			gpu.vivid = look.vivid;
 			dirty = true;
 		}
 		if(look.framegen && now_ms() - fg_screen_at > 2000)
@@ -4411,6 +4415,7 @@ static void config_load(void)
 	s->framegen = config_int("framegen", 0, 0, FG_MADE_MAX);
 	s->framegen_last = config_int("framegen_last", s->framegen ? s->framegen : 1, 1, FG_MADE_MAX);
 	s->sharpen = config_int("sharpen", SHARPEN_DEFAULT, 0, 100);
+	s->vivid = config_int("vivid", 0, 0, 100);
 	s->auto_quality = config_int("auto_quality", 0, 0, 1);
 	// RTX Video Super Resolution was always on where there is one, before there was a choice
 	s->upscale = config_int("upscale", g.gpu_vendor == VENDOR_NVIDIA ? UPSCALE_RTX : UPSCALE_PLAIN, UPSCALE_PLAIN, UPSCALE_AI);
@@ -4488,6 +4493,7 @@ static void config_save_settings(const Settings *s)
 	config_set_int("framegen", s->framegen);
 	config_set_int("framegen_last", s->framegen ? s->framegen : s->framegen_last);
 	config_set_int("sharpen", s->sharpen);
+	config_set_int("vivid", s->vivid);
 	config_set_int("auto_quality", s->auto_quality);
 	config_set_int("upscale", s->upscale);
 	config_set_int("ao_kbps", s->ao_kbps);

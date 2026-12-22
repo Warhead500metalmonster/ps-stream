@@ -81,7 +81,7 @@
 #define GRAPH_SECONDS 120
 
 enum { UI_NONE, UI_NAV0, UI_NAV1, UI_NAV2, UI_AUDIO, UI_VIDEO, UI_MUTE, UI_LOWER, UI_HK_MUTE, UI_DETAILS, UI_ADVANCED, UI_SIMPLE, UI_APPLY, UI_FIND, UI_LOGIN, UI_ACCOUNT_CLEAR, UI_PAIR, UI_REPAIR,
-	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_UPSCALE3, UI_SHARPEN, UI_AUTO_QUALITY, UI_IDS,
+	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_UPSCALE3, UI_SHARPEN, UI_VIVID, UI_AUTO_QUALITY, UI_IDS,
 	UI_PRESET0 = 60, UI_RES0 = 68, UI_FPS0 = 74, UI_CODEC0 = 78, UI_LANG0 = 82, UI_FG0 = 88, UI_MAX = 96 };
 // Two widgets with one number pull the same animation both ways, and both stop halfway
 _Static_assert(UI_IDS <= UI_PRESET0, "the widget numbers run into the presets");
@@ -100,7 +100,7 @@ static struct {
 	int timer_ticks;
 	short graph_fps[GRAPH_SECONDS], graph_lost[GRAPH_SECONDS]; // the last two minutes, oldest first
 	int graph_n, graph_lost_seen;
-	bool graph_odd, sharpen_unsaved;
+	bool graph_odd, sharpen_unsaved, vivid_unsaved;
 	bool details, advanced, was_live, weak, volume_unsaved;
 	int weak_lost, weak_drops, weak_streak;
 	unsigned loop_gaps_seen, loop_gaps3_seen; // frame gap counts at the last warning window
@@ -879,7 +879,7 @@ static void page_play(void)
 
 	// None of these reconnect, as they only change what this PC does with the picture
 	bool rtx = g.gpu_vendor == VENDOR_NVIDIA, look_changed = false;
-	float fy = cy + ch + 12, fh = 96 + 40 * open, fw = (UI_W - 48 - 36) / 4.0f, fx = 24;
+	float fy = cy + ch + 12, fh = 96 + 40 * open, fw = (UI_W - 48 - 48) / 5.0f, fx = 24;
 	wchar_t sub[64];
 	swprintf(sub, 64, L"%d → %d FPS", s.fps, s.fps * (s.framegen + 1));
 	wchar_t fg_name[32];
@@ -896,7 +896,7 @@ static void page_play(void)
 	}
 	fx += fw + 12;
 	feature(UI_UPSCALE, fx, fy, fw, fh, L"\uE740", s.upscale != UPSCALE_FSR ? L"AI büyütme" : L"FSR büyütme",
-			s.upscale == UPSCALE_PLAIN ? L"Büyüyünce net kalır" : s.upscale == UPSCALE_RTX ? L"NVIDIA RTX yapay zekâsı" : s.upscale == UPSCALE_AI ? L"PS Stream yapay zekâsı" : L"AMD FSR", s.upscale != UPSCALE_PLAIN);
+			s.upscale == UPSCALE_PLAIN ? L"Büyüyünce net kalır" : s.upscale == UPSCALE_RTX ? L"RTX yapay zekâsı" : s.upscale == UPSCALE_AI ? L"PS Stream yapay zekâsı" : L"AMD FSR", s.upscale != UPSCALE_PLAIN);
 	if(mouse_in(fx, fy, fw, fh))
 		ui.tip = rtx ? L"NVIDIA RTX yapay zekâsı görüntüyü pencereye büyütürken netleştirir. FSR için: Gelişmiş ayarlar."
 			: L"Uygulamanın kendi yapay zekâsı görüntüyü pencereye büyütürken netleştirir. FSR için: Gelişmiş ayarlar.";
@@ -925,6 +925,26 @@ static void page_play(void)
 	{
 		ui.sharpen_unsaved = false;
 		config_set_int("sharpen", s.sharpen);
+	}
+	fx += fw + 12;
+	feature(UI_VIVID, fx, fy, fw, fh, L"\uE706", L"Canlı görüntü", NULL, s.vivid > 0);
+	swprintf(sub, 64, tr(L"%%%d"), s.vivid);
+	text(s.vivid ? sub : L"Kapalı", ui.semi, fx + fw - 84, fy + 10, 68, 30, s.vivid ? C_TEXT : C_MUTED, 2, 1);
+	if(mouse_in(fx, fy, fw, fh))
+		ui.tip = L"Işığa, dokuya ve soluk renklere derinlik verir. Oyunun kendi görüntüsünü değiştirir, %50 iyi bir başlangıç.";
+	int vivid = s.vivid;
+	if(slider(UI_VIVID, fx + 22, fy + fh - 32, fw - 44, &vivid, 0, 100))
+	{
+		EnterCriticalSection(&g.lock);
+		g.settings.vivid = vivid;
+		LeaveCriticalSection(&g.lock);
+		ui.draft.vivid = s.vivid = vivid;
+		ui.vivid_unsaved = true;
+	}
+	if(ui.vivid_unsaved && ui.active != UI_VIVID)
+	{
+		ui.vivid_unsaved = false;
+		config_set_int("vivid", s.vivid);
 	}
 	fx += fw + 12;
 	feature(UI_AUTO_QUALITY, fx, fy, fw, fh, L"\uE9D9", L"Otomatik kalite", s.auto_quality ? L"Wi-Fi'a göre ayarlanır" : L"Kaliteyi sen seçersin", s.auto_quality != 0);
@@ -2979,12 +2999,13 @@ static DWORD WINAPI demo_main(void *arg)
 			}
 			// Every way of drawing in turn, while the window changes size
 			char looks[8] = "";
-			GetEnvironmentVariableA("PSSTREAM_TEST_LOOKS", looks, sizeof(looks)); // f 2x, s FSR, S always FSR, a the app's AI, r RTX, w window size, d as if dragged
+			GetEnvironmentVariableA("PSSTREAM_TEST_LOOKS", looks, sizeof(looks)); // f 2x, s FSR, S always FSR, a the app's AI, r RTX, v vivid, w window size, d as if dragged
 			if(looks[0] && count % 10 == 5)
 			{
 				int step = count / 10, up = step / 2 % 3;
 				EnterCriticalSection(&g.lock);
 				g.settings.framegen = strchr(looks, 'f') && step % 2;
+				g.settings.vivid = strchr(looks, 'v') && step % 3 ? 60 : 0;
 				g.settings.upscale = (up == UPSCALE_FSR && strchr(looks, 's')) || (up == UPSCALE_RTX && strchr(looks, 'r')) ? up
 					: strchr(looks, 'S') ? UPSCALE_FSR : strchr(looks, 'a') ? UPSCALE_AI : UPSCALE_PLAIN;
 				LeaveCriticalSection(&g.lock);
@@ -3463,7 +3484,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		g.update_note_at = GetTickCount();
 	}
 	// A second copy would fight the first one for the PS5 and the hotkeys, so show the first instead
-	if(argc < 3 && !(argc == 2 && (wcscmp(argv[1], L"--audio-gap-test") == 0 || wcscmp(argv[1], L"--dualsense-test") == 0)))
+	bool alone = argc < 3 && !(argc == 2 && (wcscmp(argv[1], L"--audio-gap-test") == 0 || wcscmp(argv[1], L"--dualsense-test") == 0));
+#ifdef PSSTREAM_TEST
+	alone = alone && !GetEnvironmentVariableW(L"PSSTREAM_TEST_MANY", NULL, 0); // the app tests run side by side
+#endif
+	if(alone)
 	{
 		bool from_update = g.relaunched || g.update_failed;
 		HANDLE single = CreateMutexW(NULL, FALSE, INSTANCE_MUTEX);

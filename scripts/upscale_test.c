@@ -85,7 +85,7 @@ static bool measure(Ai *ai, Fsr *fsr, const uint8_t *in, int w, int h, const uin
 		RECT whole = { 0, 0, W, H };
 		bool ok = true;
 		for(int i = 0; i < (k == 2 && !out ? 1 : k == 2 ? 40 : 1); i++)
-			ok = ok && (k == 1 ? fsr_draw(fsr, from, w, h, target, whole, 0.4f, NULL) : ai_enlarge(ai, from, w, h, to, W, H));
+			ok = ok && (k == 1 ? fsr_draw(fsr, from, w, h, target, whole, 0.4f, 0, NULL) : ai_enlarge(ai, from, w, h, to, W, H));
 		if(!ok)
 			return printf("FAIL %s\n", k == 1 ? fsr->error : ai->error), false;
 		D3D11_MAPPED_SUBRESOURCE m;
@@ -118,6 +118,43 @@ static bool measure(Ai *ai, Fsr *fsr, const uint8_t *in, int w, int h, const uin
 	FG_RELEASE(big);
 	FG_RELEASE(read);
 	return good;
+}
+
+// The vivid picture leaves black, white and the dark alone, and puts no halo beside an edge
+static bool vivid_safe(Fsr *fsr)
+{
+	enum { W = 640, H = 360 };
+	static uint8_t p[W * H * 4];
+	for(int i = 0; i < W * H; i++) // black, dark, grey, light and white, side by side
+		memset(p + i * 4, (const uint8_t[]){ 0, 14, 90, 170, 255 }[i % W / 128], 4);
+	ID3D11Texture2D *in = texture(W, H, D3D11_BIND_SHADER_RESOURCE, D3D11_USAGE_DEFAULT, p), *out = texture(W, H, D3D11_BIND_RENDER_TARGET, D3D11_USAGE_DEFAULT, NULL), *read = texture(W, H, 0, D3D11_USAGE_STAGING, NULL);
+	ID3D11ShaderResourceView *from = NULL;
+	ID3D11RenderTargetView *target = NULL;
+	ID3D11Device_CreateShaderResourceView(dev, (ID3D11Resource *)in, NULL, &from);
+	ID3D11Device_CreateRenderTargetView(dev, (ID3D11Resource *)out, NULL, &target);
+	RECT whole = { 0, 0, W, H };
+	D3D11_MAPPED_SUBRESOURCE m;
+	bool ok = fsr_draw(fsr, from, W, H, target, whole, 0, 1, NULL) && fsr->small_w;
+	ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)read, (ID3D11Resource *)out);
+	if(!ok || FAILED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)read, 0, D3D11_MAP_READ, 0, &m)))
+		return printf("FAIL vivid picture: %s\n", fsr->error), false;
+	const uint8_t *row = (const uint8_t *)m.pData + 180 * m.RowPitch;
+	int flat[5], halo = 0;
+	for(int k = 0; k < 5; k++)
+	{
+		flat[k] = row[(k * 128 + 64) * 4];
+		for(int x = k * 128 + 2; x < k * 128 + 126; x++)
+			halo = abs(row[x * 4] - flat[k]) > halo ? abs(row[x * 4] - flat[k]) : halo;
+	}
+	ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)read, 0);
+	ok = flat[0] == 0 && flat[1] >= 13 && flat[1] <= 15 && flat[2] < flat[3] && flat[3] > 170 && flat[4] == 255 && halo <= 6;
+	printf("%s vivid picture: 0 14 90 170 255 become %d %d %d %d %d, at most %d off beside an edge\n", ok ? "ok  " : "FAIL", flat[0], flat[1], flat[2], flat[3], flat[4], halo);
+	FG_RELEASE(from);
+	FG_RELEASE(target);
+	FG_RELEASE(in);
+	FG_RELEASE(out);
+	FG_RELEASE(read);
+	return ok;
 }
 
 // Circles, slanted bars and small blocks like writing, drawn at 6 times the size and brought down evenly
@@ -172,6 +209,8 @@ int main(int argc, char **argv)
 			fclose(out);
 	}
 	else
+	{
+		bad += !vivid_safe(&fsr);
 		for(int k = 0; k < 3; k++)
 		{
 			static const char *const names[] = { "rings", "slanted bars", "writing" };
@@ -185,6 +224,7 @@ int main(int argc, char **argv)
 			free(b);
 			free(c);
 		}
+	}
 	ai_close(&ai);
 	fsr_close(&fsr);
 	return bad != 0;

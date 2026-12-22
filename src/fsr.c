@@ -18,9 +18,12 @@
 // Uses the shader compiler of framegen.c and the network of ai.c, so it's included after them.
 
 static const char fsr_hlsl[] =
-"cbuffer P : register(b0) { float2 src; float2 dst; float2 at; float sharp; float pad; };\n"
+"cbuffer P : register(b0) { float2 src; float2 dst; float2 at; float sharp; float vivid; };\n"
 "Texture2D<float4> T : register(t0);\n"
+"Texture2D<float2> G : register(t1);\n"
 "RWTexture2D<float4> O : register(u0);\n"
+"RWTexture2D<float2> OG : register(u1);\n"
+"SamplerState lin : register(s0);\n"
 "float3 px(int2 p) { return T[clamp(p, 0, int2(src) - 1)].rgb; }\n"
 "float lum(float3 c) { return c.b * 0.5 + c.r * 0.5 + c.g; }\n"
 
@@ -62,6 +65,42 @@ static const char fsr_hlsl[] =
 "  O[id.xy] = float4(clamp(sum / all, min(min(f, g), min(j, k)), max(max(f, g), max(j, k))), 1);\n"
 "}\n"
 
+// Vivid picture: the light is parted from the texture lying in it, and each gets more depth. The light is
+// followed with a guided filter (He et al.) on a picture 8 times smaller: it stays flat inside a surface
+// and jumps where the picture does, so nothing gets a halo around it.
+"float bright(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }\n"
+"[numthreads(8,8,1)] void gist(uint3 id : SV_DispatchThreadID) {\n"
+"  uint2 n; OG.GetDimensions(n.x, n.y); if(any(id.xy >= n)) return;\n"
+"  float2 s = 0;\n"
+"  [unroll] for(int y = 0; y < 4; y++) [unroll] for(int x = 0; x < 4; x++) { float v = bright(T.SampleLevel(lin, (id.xy + (float2(x, y) + 0.5) / 4) / n, 0).rgb); s += float2(v, v * v); }\n"
+"  OG[id.xy] = s / 16;\n"
+"}\n"
+"float2 around(int2 p, int2 n) { float2 s = 0; [unroll] for(int y = -3; y <= 3; y++) [unroll] for(int x = -3; x <= 3; x++) s += G[clamp(p + int2(x, y), 0, n - 1)]; return s / 49; }\n"
+"[numthreads(8,8,1)] void follow(uint3 id : SV_DispatchThreadID) {\n"
+"  uint2 n; OG.GetDimensions(n.x, n.y); if(any(id.xy >= n)) return;\n"
+"  float2 m = around(id.xy, n); float v = max(m.y - m.x * m.x, 0), a = v / (v + 0.001); OG[id.xy] = float2(a, m.x * (1 - a));\n"
+"}\n"
+"[numthreads(8,8,1)] void even(uint3 id : SV_DispatchThreadID) {\n"
+"  uint2 n; OG.GetDimensions(n.x, n.y); if(any(id.xy >= n)) return;\n"
+"  OG[id.xy] = around(id.xy, n);\n"
+"}\n"
+"float3 enliven(float3 c, float2 uv) {\n"
+"  float2 g = G.SampleLevel(lin, uv, 0); float v = bright(c), light = saturate(g.x * v + g.y), fine = v - light;\n"
+// Lit places get brighter and shadows a little deeper, but the dark ones stay as they are, so what hides in
+// them can still be seen. Black and white stay too.
+"  float k = light - 0.3, to = light + vivid * light * (1 - light) * k * (k > 0 ? 0.9 : 0.9 * smoothstep(0.03, 0.2, light));\n"
+// The faintest texture is mostly what compression left, and isn't brought out
+"  to += fine * (1 + 0.9 * vivid * smoothstep(0.002, 0.016, abs(fine)) * (1 - smoothstep(0.1, 0.3, abs(fine))));\n"
+"  float3 o = c * clamp(max(to, 0) / max(v, 0.004), 0.5, 1.8);\n"
+// Pale colours gain more than strong ones, and skin, between red and yellow, less
+"  float hi = max(o.r, max(o.g, o.b)), lo = min(o.r, min(o.g, o.b)), sat = hi > 0 ? (hi - lo) / hi : 0;\n"
+"  float skin = saturate(1 - abs((o.g - o.b) / max(hi - lo, 0.001) - 0.4) * 2.5) * (o.r >= o.g && o.g >= o.b);\n"
+"  float y = bright(o); o = y + (o - y) * (1 + 0.45 * vivid * (1 - sat) * (1 - 0.6 * skin));\n"
+// Whatever leaves the range is pulled back towards grey, which keeps its hue
+"  float over = max(o.r, max(o.g, o.b)); if(over > 1 && over > y) o = y < 1 ? y + (o - y) * (1 - y) / (over - y) : 1;\n"
+"  return saturate(o);\n"
+"}\n"
+
 "float4 cover(uint v : SV_VertexID) : SV_Position { return float4(v == 1 ? 3 : -1, v == 2 ? -3 : 1, 0, 1); }\n"
 
 "float4 rcas(float4 pos : SV_Position) : SV_Target {\n"
@@ -74,17 +113,18 @@ static const char fsr_hlsl[] =
 "  float bl = lum(b), dl = lum(d), el = lum(e), fl = lum(f), hl = lum(h);\n"
 "  float range = max(max(max(bl, dl), max(el, fl)), hl) - min(min(min(bl, dl), min(el, fl)), hl);\n"
 "  lobe *= 1 - 0.5 * saturate(abs(0.25 * (bl + dl + fl + hl) - el) / max(range, 1e-4));\n"
-"  return float4((lobe * (b + d + h + f) + e) / (4 * lobe + 1), 1);\n"
+"  float3 o = (lobe * (b + d + h + f) + e) / (4 * lobe + 1);\n"
+"  return float4(vivid > 0 ? enliven(saturate(o), (p + 0.5) / dst) : o, 1);\n"
 "}\n";
 
 typedef struct {
-	float src[2], dst[2], at[2], sharp, pad;
+	float src[2], dst[2], at[2], sharp, vivid;
 } FsrParams;
 
 typedef struct {
 	ID3D11Device *dev;
 	ID3D11DeviceContext *ctx;
-	ID3D11ComputeShader *easu;
+	ID3D11ComputeShader *easu, *light[3]; // and those that follow the light for the vivid picture
 	ID3D11VertexShader *cover;
 	ID3D11PixelShader *rcas;
 	ID3D11Buffer *params;
@@ -92,8 +132,24 @@ typedef struct {
 	ID3D11ShaderResourceView *big_in;
 	ID3D11UnorderedAccessView *big_out;
 	int w, h;
+	ID3D11Texture2D *small[2];
+	ID3D11ShaderResourceView *small_in[2];
+	ID3D11UnorderedAccessView *small_out[2];
+	ID3D11SamplerState *linear;
+	int small_w, small_h;
 	char error[160];
 } Fsr;
+
+static void fsr_small_free(Fsr *f)
+{
+	for(int i = 0; i < 2; i++)
+	{
+		FG_RELEASE(f->small_in[i]);
+		FG_RELEASE(f->small_out[i]);
+		FG_RELEASE(f->small[i]);
+	}
+	f->small_w = f->small_h = 0;
+}
 
 static void fsr_close(Fsr *f)
 {
@@ -104,6 +160,10 @@ static void fsr_close(Fsr *f)
 	FG_RELEASE(f->big_in);
 	FG_RELEASE(f->big_out);
 	FG_RELEASE(f->big);
+	fsr_small_free(f);
+	for(int i = 0; i < 3; i++)
+		FG_RELEASE(f->light[i]);
+	FG_RELEASE(f->linear);
 	f->dev = NULL;
 	f->ctx = NULL;
 	f->w = f->h = 0;
@@ -140,11 +200,61 @@ static bool fsr_open(Fsr *f, ID3D11Device *dev, ID3D11DeviceContext *ctx)
 	return ok;
 }
 
+// The light of `in` for the vivid picture, into small_in[0]. The shaders are compiled the first time.
+static bool fsr_light(Fsr *f, ID3D11ShaderResourceView *in, int w, int h)
+{
+	static const char *const entry[3] = { "gist", "follow", "even" };
+	for(int i = 0; i < 3; i++)
+		if(!f->light[i])
+		{
+			ID3DBlob *cs = gpu_compile(fsr_hlsl, sizeof(fsr_hlsl) - 1, entry[i], "cs_5_0", f->error, sizeof(f->error));
+			bool ok = cs && SUCCEEDED(ID3D11Device_CreateComputeShader(f->dev, ID3D10Blob_GetBufferPointer(cs), ID3D10Blob_GetBufferSize(cs), NULL, &f->light[i]));
+			FG_RELEASE(cs);
+			if(!ok)
+				return false;
+		}
+	D3D11_SAMPLER_DESC sd = { .Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR, .AddressU = D3D11_TEXTURE_ADDRESS_CLAMP, .AddressV = D3D11_TEXTURE_ADDRESS_CLAMP,
+		.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP, .ComparisonFunc = D3D11_COMPARISON_NEVER, .MaxLOD = D3D11_FLOAT32_MAX };
+	if(!f->linear && FAILED(ID3D11Device_CreateSamplerState(f->dev, &sd, &f->linear)))
+		return false;
+	int sw = (w + 7) / 8, sh = (h + 7) / 8;
+	if(sw != f->small_w || sh != f->small_h)
+	{
+		fsr_small_free(f);
+		D3D11_TEXTURE2D_DESC td = { .Width = (UINT)sw, .Height = (UINT)sh, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_R32G32_FLOAT,
+			.SampleDesc = { 1, 0 }, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS };
+		for(int i = 0; i < 2; i++)
+			if(FAILED(ID3D11Device_CreateTexture2D(f->dev, &td, NULL, &f->small[i]))
+				|| FAILED(ID3D11Device_CreateShaderResourceView(f->dev, (ID3D11Resource *)f->small[i], NULL, &f->small_in[i]))
+				|| FAILED(ID3D11Device_CreateUnorderedAccessView(f->dev, (ID3D11Resource *)f->small[i], NULL, &f->small_out[i])))
+			{
+				fsr_small_free(f);
+				return false;
+			}
+		f->small_w = sw;
+		f->small_h = sh;
+	}
+	ID3D11DeviceContext_CSSetSamplers(f->ctx, 0, 1, &f->linear);
+	for(int i = 0; i < 3; i++)
+	{
+		// Into 0, then 1, then 0 again
+		ID3D11ShaderResourceView *from[2] = { i ? NULL : in, i ? f->small_in[~i & 1] : NULL }, *none[2] = { 0 };
+		ID3D11UnorderedAccessView *no_out = NULL;
+		ID3D11DeviceContext_CSSetShader(f->ctx, f->light[i], NULL, 0);
+		ID3D11DeviceContext_CSSetUnorderedAccessViews(f->ctx, 1, 1, &f->small_out[i & 1], NULL);
+		ID3D11DeviceContext_CSSetShaderResources(f->ctx, 0, 2, from);
+		ID3D11DeviceContext_Dispatch(f->ctx, (UINT)(sw + 7) / 8, (UINT)(sh + 7) / 8, 1);
+		ID3D11DeviceContext_CSSetShaderResources(f->ctx, 0, 2, none);
+		ID3D11DeviceContext_CSSetUnorderedAccessViews(f->ctx, 1, 1, &no_out, NULL);
+	}
+	return true;
+}
+
 // Draws the RGB picture `in` of src_w x src_h into `out`, enlarged to fill dest, black around it, and
 // sharpened by `sharp` from 0 to 1. One that is dest's size already is only sharpened. With `ai` the network
 // enlarges it instead of EASU.
-// The caller holds the device's lock.
-static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h, ID3D11RenderTargetView *out, RECT dest, float sharp, Ai *ai)
+// `vivid`, from 0 to 1, gives light, texture and colour more depth. The caller holds the device's lock.
+static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h, ID3D11RenderTargetView *out, RECT dest, float sharp, float vivid, Ai *ai)
 {
 	int w = dest.right - dest.left, h = dest.bottom - dest.top;
 	bool enlarge = src_w != w || src_h != h;
@@ -166,7 +276,7 @@ static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h,
 		f->w = w;
 		f->h = h;
 	}
-	FsrParams p = { { (float)src_w, (float)src_h }, { (float)w, (float)h }, { (float)dest.left, (float)dest.top }, sharp, 0 };
+	FsrParams p = { { (float)src_w, (float)src_h }, { (float)w, (float)h }, { (float)dest.left, (float)dest.top }, sharp, vivid };
 	ID3D11ShaderResourceView *none = NULL;
 	ID3D11UnorderedAccessView *no_out = NULL;
 	ID3D11RenderTargetView *no_target = NULL;
@@ -190,6 +300,12 @@ static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h,
 		ID3D11DeviceContext_CSSetUnorderedAccessViews(f->ctx, 0, 1, &no_out, NULL);
 	}
 
+	if(vivid > 0 && !fsr_light(f, enlarge ? f->big_in : in, w, h))
+	{
+		// The picture matters more than how lively it is
+		p.vivid = 0;
+		ID3D11DeviceContext_UpdateSubresource(f->ctx, (ID3D11Resource *)f->params, 0, NULL, &p, 0, 0);
+	}
 	static const float black[4] = { 0, 0, 0, 1 };
 	D3D11_VIEWPORT view = { (float)dest.left, (float)dest.top, (float)w, (float)h, 0, 1 };
 	ID3D11DeviceContext_ClearRenderTargetView(f->ctx, out, black);
@@ -200,9 +316,11 @@ static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h,
 	ID3D11DeviceContext_VSSetShader(f->ctx, f->cover, NULL, 0);
 	ID3D11DeviceContext_PSSetShader(f->ctx, f->rcas, NULL, 0);
 	ID3D11DeviceContext_PSSetConstantBuffers(f->ctx, 0, 1, &f->params);
-	ID3D11DeviceContext_PSSetShaderResources(f->ctx, 0, 1, enlarge ? &f->big_in : &in);
+	ID3D11ShaderResourceView *shown[2] = { enlarge ? f->big_in : in, p.vivid > 0 ? f->small_in[0] : NULL }, *nothing[2] = { 0 };
+	ID3D11DeviceContext_PSSetShaderResources(f->ctx, 0, 2, shown);
+	ID3D11DeviceContext_PSSetSamplers(f->ctx, 0, 1, &f->linear);
 	ID3D11DeviceContext_Draw(f->ctx, 3, 0);
-	ID3D11DeviceContext_PSSetShaderResources(f->ctx, 0, 1, &none);
+	ID3D11DeviceContext_PSSetShaderResources(f->ctx, 0, 2, nothing);
 	ID3D11DeviceContext_OMSetRenderTargets(f->ctx, 1, &no_target, NULL);
 	return true;
 }

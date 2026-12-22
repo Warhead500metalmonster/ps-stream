@@ -1,12 +1,14 @@
 # Runs the test build of the app (cmake target ps-stream-test) through a few situations that once went
 # wrong, with no PS5: a stand-in on 127.0.0.1 answers instead. Each test gets its own data folder with a
 # fake pairing, so nothing reaches a real console or the real settings.
+# They mostly wait, so they run at the same time, each with an address of its own for its stand-in.
 # Usage: python -I scripts/app_tests.py <ps-stream-test.exe> <work folder>
 import ctypes, os, shutil, socket, subprocess, sys, threading, time
 
 exe = os.path.abspath(sys.argv[1])
 work = os.path.abspath(sys.argv[2])
 KEY = '30' * 16
+mine = threading.local()  # .host: this test's own 127.0.0.x
 # A crash would otherwise wait on Windows' "stopped working" box. The app inherits this.
 ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)  # SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX
 
@@ -17,19 +19,26 @@ def data_dir(name, **settings):
     os.makedirs(d)
     base = {'autostart_audio': 0, 'auto_wake': 0, 'wifi_opt': 0, 'tune_v': 1, 'tour_seen': 100}
     base.update(settings)
-    lines = ['[ps5]', 'host=127.0.0.1', 'host_id=000000000000', f'regist_key={KEY}', f'morning={KEY}', '[settings]']
+    lines = ['[ps5]', f'host={mine.host}', 'host_id=000000000000', f'regist_key={KEY}', f'morning={KEY}', '[settings]']
     lines += [f'{k}={v}' for k, v in base.items()]
     with open(os.path.join(d, 'config.ini'), 'w', newline='\r\n') as f:
         f.write('\n'.join(lines) + '\n')
     return d
 
 
-def run(d, seconds, *args, **env):
-    full = dict(os.environ, PSSTREAM_TEST_DIR=d, **env)
+def run(d, seconds, *args, until=None, **env):
+    # Ends when the app does, after `seconds`, or a moment after the log says `until`
+    full = dict(os.environ, PSSTREAM_TEST_DIR=d, PSSTREAM_TEST_MANY='1', **env)
     p = subprocess.Popen([exe, *args], env=full)
-    try:
-        p.wait(seconds)
-    except subprocess.TimeoutExpired:
+    end = time.monotonic() + seconds
+    while p.poll() is None and time.monotonic() < end:
+        time.sleep(0.5)
+        if until and os.path.exists(os.path.join(d, 'log.txt')):
+            with open(os.path.join(d, 'log.txt'), encoding='utf-8', errors='replace') as f:
+                if until in f.read():
+                    time.sleep(1)
+                    break
+    if p.poll() is None:
         p.kill()
         p.wait()
     time.sleep(0.5)
@@ -49,7 +58,7 @@ class FakePS5:
         self.held = []
         self.server = socket.socket()
         self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.server.bind(('127.0.0.1', 9295))
+        self.server.bind((mine.host, 9295))
         self.server.listen(8)
         self.server.settimeout(0.5)
         self.requests = 0
@@ -117,7 +126,7 @@ def test_drop_retried():
     fake = FakePS5(hang=1)
     try:
         d = data_dir('drop', autostart_audio=1, reconnect=0)
-        log = run(d, 80, PSSTREAM_TEST_DROP='1')
+        log = run(d, 80, until='not trying again', PSSTREAM_TEST_DROP='1')
     finally:
         fake.close()
     dropped = 'trying again for 60 s although auto reconnect is off' in log
@@ -200,10 +209,25 @@ def test_dualsense():
     return good, ', '.join(detail)
 
 
-failed = 0
-for test in (test_crash, test_in_use_retried, test_drop_retried, test_hidden_video_lightened, test_loop_restarted,
-             test_no_answer_retried_fast, test_wifi_other_network, test_dualsense):
-    ok, detail = test()
-    print(f'{"ok  " if ok else "FAIL"} {test.__name__}: {detail}', flush=True)
-    failed += not ok
-sys.exit(1 if failed else 0)
+TESTS = (test_crash, test_in_use_retried, test_drop_retried, test_hidden_video_lightened, test_loop_restarted,
+             test_no_answer_retried_fast, test_wifi_other_network, test_dualsense)
+
+
+def one(at, test):
+    mine.host = f'127.0.0.{at + 2}'
+    try:
+        ok, detail = test()
+    except Exception as e:
+        ok, detail = False, repr(e)
+    print(f'{"ok  " if ok else "FAIL"} {test.__name__}: {detail}\n', end='', flush=True)
+    results.append(bool(ok))
+
+
+results = []
+threads = [threading.Thread(target=one, args=x) for x in enumerate(TESTS)]
+for t in threads:
+    t.start()
+    time.sleep(0.3)
+for t in threads:
+    t.join()
+sys.exit(0 if len(results) == len(TESTS) and all(results) else 1)
