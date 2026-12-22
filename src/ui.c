@@ -81,7 +81,7 @@
 #define GRAPH_SECONDS 120
 
 enum { UI_NONE, UI_NAV0, UI_NAV1, UI_NAV2, UI_AUDIO, UI_VIDEO, UI_MUTE, UI_LOWER, UI_HK_MUTE, UI_DETAILS, UI_ADVANCED, UI_SIMPLE, UI_APPLY, UI_FIND, UI_LOGIN, UI_ACCOUNT_CLEAR, UI_PAIR, UI_REPAIR,
-	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_UPSCALE3, UI_SHARPEN, UI_VIVID, UI_AUTO_QUALITY, UI_IDS,
+	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_SWIPE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_UPSCALE3, UI_SHARPEN, UI_VIVID, UI_AUTO_QUALITY, UI_IDS,
 	UI_PRESET0 = 60, UI_RES0 = 68, UI_FPS0 = 74, UI_CODEC0 = 78, UI_LANG0 = 82, UI_FG0 = 88, UI_MAX = 96 };
 // Two widgets with one number pull the same animation both ways, and both stop halfway
 _Static_assert(UI_IDS <= UI_PRESET0, "the widget numbers run into the presets");
@@ -1073,7 +1073,7 @@ static bool settings_dirty(const Settings *a, const Settings *b)
 	return a->res != b->res || a->fps != b->fps || a->kbps != b->kbps || a->h265 != b->h265 || a->hw != b->hw
 		|| a->framegen != b->framegen || a->upscale != b->upscale || a->ao_kbps != b->ao_kbps || a->loss_pct != b->loss_pct
 		|| a->wifi_opt != b->wifi_opt || a->autostart_audio != b->autostart_audio
-		|| a->win_start != b->win_start || a->tray != b->tray || a->auto_wake != b->auto_wake || a->gamepad != b->gamepad
+		|| a->win_start != b->win_start || a->tray != b->tray || a->auto_wake != b->auto_wake || a->gamepad != b->gamepad || a->touch_swipe != b->touch_swipe
 		|| a->reconnect != b->reconnect || a->hotkey_audio != b->hotkey_audio || a->hotkey_video != b->hotkey_video || a->hotkey_mute != b->hotkey_mute
 		|| strcmp(a->device, b->device) != 0;
 }
@@ -1144,6 +1144,10 @@ static void page_settings_simple(void)
 	plain_switch(UI_WINSTART, L"Windows ile başlat", L"Bilgisayar açılınca uygulama da açılsın", x, y, w, &d->win_start);
 	y += 66;
 	plain_switch(UI_TRAY, L"Tepsiye küçült", L"Küçültünce saatin yanında dursun", x, y, w, &d->tray);
+	y += 66;
+	plain_switch(UI_SWIPE, L"Dokunmatikte kaydırma", L"DualSense'te basmadan parmakla kaydır", x, y, w, &d->touch_swipe);
+	if(mouse_in(x, y, w, 50))
+		ui.tip = L"Haritayı veya menüyü parmakla kaydırmak için. Açıkken elin değince harita kendiliğinden açılabilir.";
 	y += 76;
 
 	heading(L"YARDIM", x, y);
@@ -3056,7 +3060,8 @@ static DWORD WINAPI demo_main(void *arg)
 // (the audio only start of 2026-11-24 12:02: 171, 157 and 531 ms in the first 7 s), LOSS, and SPIKE
 // (2026-12-05 19:38: a single 625 ms gap on Wi-Fi that was fine before and after), and BAD (2026-12-12
 // 15:28: 10 or so gaps of 200 to 800 ms in every 30 s while the PC downloaded at 20 Mbps), and WIRED
-// (2026-12-22, both on cable: 30 to 80 ms every few seconds, with quiet moments that let the buffer shrink).
+// (2026-12-22, both on cable: 30 to 80 ms every few seconds, with quiet moments that let the buffer shrink), and
+// LATE (0.35 s of sound more than there should be, with no gap before it).
 static DWORD WINAPI audio_gap_test_main(void *arg)
 {
 	(void)arg;
@@ -3088,11 +3093,14 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 	bool bad_pattern = strcmp(pattern, "BAD") == 0;
 	static const int wired_gaps[] = { 30, 30, 40, 30, 50, 60, 30, 50, 30, 30, 50, 80 };
 	bool wired = strcmp(pattern, "WIRED") == 0;
+	bool late = strcmp(pattern, "LATE") == 0;
 	int seconds = start_pattern ? 20 : wired ? 240 : 45;
 	while(GetTickCount() - start < (DWORD)seconds * 1000 && !g.quit)
 	{
 		bool gap;
-		if(spike)
+		if(late)
+			gap = false;
+		else if(spike)
 			gap = piece >= 500 && piece < 563;
 		else if(bad_pattern)
 			gap = piece % 250 >= 250 - bad[(piece / 250) % 6] / 10;
@@ -3110,7 +3118,7 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 		{
 			for(; held > 0 && !loss; held--)
 				audio_frame_cb(tone, 480, NULL);
-			held = 0;
+			held = late && piece == 1000 ? 35 : 0;
 			audio_frame_cb(tone, 480, NULL);
 		}
 		piece++;
@@ -3272,19 +3280,22 @@ static DWORD WINAPI ds5_test_main(void *arg)
 	ChiakiControllerState st;
 	PadFinger fingers[CHIAKI_CONTROLLER_TOUCHES_MAX] = { { true, 0.25f, 0.5f } };
 	chiaki_controller_state_set_idle(&st);
-	pad_touch_set(fingers, &st);
+	pad_touch_set(fingers, false, &st);
 	bool brushed = st.touches[0].id >= 0;
 	st.buttons = CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
-	pad_touch_set(fingers, &st);
+	pad_touch_set(fingers, false, &st);
 	int first = st.touches[0].id;
 	bool placed = first >= 0 && st.touches[0].x == 480 && st.touches[1].id < 0;
 	chiaki_controller_state_set_idle(&st);
-	pad_touch_set(fingers, &st);
+	pad_touch_set(fingers, false, &st);
 	bool ended = st.touches[0].id < 0;
 	st.buttons = CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
-	pad_touch_set(fingers, &st);
+	pad_touch_set(fingers, false, &st);
 	ds5_check("a brushed touchpad is no swipe", !brushed && ended);
 	ds5_check("a pressed touchpad says where", placed && st.touches[0].id >= 0 && st.touches[0].id != first);
+	chiaki_controller_state_set_idle(&st);
+	pad_touch_set(fingers, true, &st);
+	ds5_check("a swipe with the setting on", st.touches[0].id >= 0);
 
 	// A second of vibration, then a burst of half a second at once, as after a gap
 	bool device = haptics_dev != 0;

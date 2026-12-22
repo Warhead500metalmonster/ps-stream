@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.6.1"
+#define APP_VERSION "1.6.2"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -100,7 +100,10 @@
 // Real sessions had sound arrive with 150 to 300 ms gaps and no loss at all, several times a minute,
 // and a buffer held to 100 ms dropped out at every one. Up to 300 ms covers most of them; on Wi-Fi
 // that doesn't need it, the buffer stays small.
-#define AUDIO_TARGET_MIN_MS 30
+// Not under 80, up to 1.6.1 it was 30: with PC and PS5 both on cable, gaps of 45 to 80 ms still came all the
+// time, and 3 dropped out in the first 6 minutes of a session on 2026-12-22. In the test after it, 4 dropouts
+// in 4 minutes became none, with the sound 12 ms further behind.
+#define AUDIO_TARGET_MIN_MS 80
 #define AUDIO_TARGET_MAX_MS 300
 // With video off, the picture is on the TV and only the sound comes to the PC, so it can trail a
 // little more. Real audio-only sessions had sound arrive in 0.5 to 1.4 s pieces; the user chose
@@ -122,6 +125,7 @@
 #define AUDIO_HOLD_PART_MS 30000
 #define AUDIO_HOLD_PARTS 8
 #define AUDIO_HOLD_GAP_MAX_MS 100
+#define AUDIO_HOLD_SLACK_MS 20
 // Only a gap that comes again within this long grows the buffer all the way to it, as in GTA 6 where
 // they came every few seconds. A single one grows it a little; on 2026-12-05 one gap took it from 157
 // to 400 ms although the Wi-Fi stayed fine before and after.
@@ -134,6 +138,11 @@
 // backlog this much past the buffer is cut down at once: one jump right after the gap's own silence.
 #define AUDIO_BURST_WINDOW_MS 3000
 #define AUDIO_BURST_SLACK_MS 100
+// Sound can also pile up without a dropout, as when the sound device opens late. Under the limit nothing
+// took that away in a game that never goes quiet, and the sound stayed up to 0.65 s behind for good. A backlog
+// that never went below this much past the buffer for so long is caught up by playing faster.
+#define AUDIO_STUCK_SLACK_MS 120
+#define AUDIO_STUCK_MS 4000
 // The "Max delay" setting: a backlog past it is thrown away, and the buffer grows to two thirds of it
 #define AUDIO_BUFFER_DEFAULT_MS 400
 // The PS5 sends sound in bursts for the first seconds of a stream: across real sessions, half of the
@@ -217,6 +226,7 @@ typedef struct {
 	int vivid; // 0 to 100, depth in light, texture and colour
 	int auto_quality; // pick the next connection's quality from how the last one went
 	int volume, buffer_ms, loss_pct, reconnect, wifi_opt, autostart_audio, win_start, tray, auto_wake, gamepad;
+	int touch_swipe; // fingers count on the touchpad without pressing it
 	int hotkey_audio, hotkey_video, hotkey_mute; // HKM_GETHOTKEY format
 	char device[256]; // empty is the system default
 } Settings;
@@ -283,6 +293,7 @@ static struct {
 	ChiakiOpusDecoder opus;
 	SDL_AudioDeviceID audio_dev;
 	uint32_t audio_channels, audio_rate;
+	DWORD audio_stuck_at; // since when the backlog has been well past the buffer
 	bool audio_waiting, audio_trimming, audio_only, audio_refill, audio_fast, audio_even;
 	bool hevc_hw; // presets use H.265, see presets_hevc
 	int audio_target_ms;
@@ -725,7 +736,7 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 			else if(g.audio_hold[i] > hold)
 				hold = g.audio_hold[i];
 		}
-		g.audio_hold_ms = hold ? hold + AUDIO_TARGET_STEP_MS : 0;
+		g.audio_hold_ms = hold ? hold + AUDIO_HOLD_SLACK_MS : 0;
 		g.audio_hold_at = now;
 		g.audio_hold_part = (g.audio_hold_part + 1) % AUDIO_HOLD_PARTS;
 		g.audio_hold[g.audio_hold_part] = 0;
@@ -745,7 +756,12 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 		&& queued > (Uint32)(target + AUDIO_BURST_SLACK_MS) * bytes_per_ms;
 	// A burst is caught up by playing a little faster until it's gone, which nobody hears. Only one far
 	// over the limit is cut, as playing that much faster takes too long.
-	if((burst || queued > (Uint32)backlog_max * bytes_per_ms) && !warming)
+	if(warming || g.audio_waiting || queued <= (Uint32)(target + AUDIO_STUCK_SLACK_MS) * bytes_per_ms)
+		g.audio_stuck_at = now;
+	bool stuck = now - g.audio_stuck_at >= AUDIO_STUCK_MS;
+	if(stuck && !g.audio_fast)
+		CHIAKI_LOGI(&g.log, "Sound stayed %u ms behind, catching up to %d ms", (unsigned)(queued / bytes_per_ms), target);
+	if((burst || stuck || queued > (Uint32)backlog_max * bytes_per_ms) && !warming)
 		g.audio_fast = true;
 	if(queued <= (Uint32)(target + AUDIO_DRAIN_SLACK_MS / 2) * bytes_per_ms || g.audio_waiting)
 		g.audio_fast = false;
@@ -1574,7 +1590,9 @@ static bool gpu_draw(GpuView *v, const AVFrame *f, ID3D11Texture2D *made, bool f
 	if(ok && !in && !made)
 		in = gpu_input(v, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]);
 	// On its own, 0.4 to 0.7 brought FSR closest to a real 1080p picture
-	float sharp = v->sharpen / 100.0f;
+	// The top of the slider is half of what RCAS can do. People set it to 100%, and all of it took RTX's picture
+	// from 0.974 to 0.925 of the original (SSIM). The first fifth, with the default at its end, is as it was.
+	float sharp = v->sharpen <= SHARPEN_DEFAULT ? v->sharpen / 100.0f : 0.2f + (v->sharpen - SHARPEN_DEFAULT) * 0.3f / (100 - SHARPEN_DEFAULT);
 	// The network draws edges sharp by itself. Until its shaders are ready, or where it can't run, FSR does it.
 	Ai *ai = NULL;
 	if(ok && v->by_fsr && v->upscale == UPSCALE_AI && !v->ai_failed && v->rgb_w < v->dest.right - v->dest.left && ai_ready())
@@ -2881,19 +2899,19 @@ static bool pad_is_playstation(SDL_GameController *pad)
 }
 
 // Where the fingers are on the touchpad of a DualSense or DualShock 4, for games that ask which side was pressed.
-// Only while it is pressed down: in v1.5.0 a palm or thumb that brushed it was a swipe to the game, which
+// Only while it is pressed down, unless the setting for swipes is on: in v1.5.0 a palm or thumb that brushed it was a swipe to the game, which
 // opened its map by itself. The PS5 tells one touch from the next by its number, so each keeps its own
 // until it ends.
 #define TOUCH_W 1920
 #define TOUCH_H 1079
 typedef struct { bool down; float x, y; } PadFinger;
-static void pad_touch_set(const PadFinger *fingers, ChiakiControllerState *state)
+static void pad_touch_set(const PadFinger *fingers, bool swipe, ChiakiControllerState *state)
 {
 	static int8_t ids[CHIAKI_CONTROLLER_TOUCHES_MAX] = { -1, -1 };
 	static uint8_t next;
 	for(int i = 0; i < CHIAKI_CONTROLLER_TOUCHES_MAX; i++)
 	{
-		if(!fingers[i].down || !(state->buttons & CHIAKI_CONTROLLER_BUTTON_TOUCHPAD))
+		if(!fingers[i].down || !(swipe || state->buttons & CHIAKI_CONTROLLER_BUTTON_TOUCHPAD))
 		{
 			ids[i] = -1;
 			continue;
@@ -2921,7 +2939,7 @@ static void pad_touch(SDL_GameController **pads, ChiakiControllerState *state)
 		Uint8 down = 0;
 		fingers[i].down = SDL_GameControllerGetTouchpadFinger(pad, 0, i, &down, &fingers[i].x, &fingers[i].y, NULL) == 0 && down;
 	}
-	pad_touch_set(fingers, state);
+	pad_touch_set(fingers, settings_get().touch_swipe != 0, state);
 }
 
 // The colour the game gives the controller's light, and a word when its battery runs low
@@ -4457,6 +4475,7 @@ static void config_load(void)
 	s->loss_pct = config_int("loss_pct", 5, 1, 20);
 	s->reconnect = config_int("reconnect", 1, 0, 1);
 	s->gamepad = config_int("gamepad", 0, 0, 1);
+	s->touch_swipe = config_int("touch_swipe", 0, 0, 1);
 	s->wifi_opt = config_int("wifi_opt", 1, 0, 1);
 	// Once, with 1.3.21's presets. Sound only asks the PS5 for a picture nobody sees, and at 2 Mbps it took
 	// four times the Wi-Fi time of the default for nothing. "Low latency" was off on the PC this is made
@@ -4506,6 +4525,7 @@ static void config_save_settings(const Settings *s)
 	config_set_int("loss_pct", s->loss_pct);
 	config_set_int("reconnect", s->reconnect);
 	config_set_int("gamepad", s->gamepad);
+	config_set_int("touch_swipe", s->touch_swipe);
 	config_set_int("wifi_opt", s->wifi_opt);
 	config_set_int("autostart_audio", s->autostart_audio);
 	config_set_int("tray", s->tray);
