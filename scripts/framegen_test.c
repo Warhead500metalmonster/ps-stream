@@ -219,6 +219,40 @@ static double worst_parts(const uint8_t *a, const uint8_t *b)
 typedef struct { double made, held, mixed, worst, parts; int n; } Score;
 
 // With `sent`, the pictures to work from come out of that clip of 30 a second instead, as the encoder left them
+// Two pictures between every two, at a quarter and three quarters of the way, against the scene at those times
+static bool other_times(FrameGen *fg, int kind, const char *name)
+{
+	size_t n = (size_t)W * H * 3 / 2;
+	uint8_t *a = malloc(n), *b = malloc(n), *real = malloc(n), *made = malloc(n);
+	double worst = 99, held = 0;
+	framegen_forget(fg);
+	scene(a, kind, 4);
+	scene(b, kind, 6);
+	for(int i = 0; i < 2; i++)
+	{
+		ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)upload, 0, NULL, i ? b : a, W, 0);
+		framegen_push(fg, upload, 0, W, H);
+	}
+	for(int i = 0; i < 2; i++)
+	{
+		scene(real, kind, i ? 5.5 : 4.5);
+		ID3D11Texture2D *t = framegen_make(fg, i ? 0.75f : 0.25f);
+		if(!t)
+			return printf("FAIL no picture at another time\n"), false;
+		read_nv12(t, made);
+		double m = psnr(made, real, (size_t)W * H), h = psnr(i ? b : a, real, (size_t)W * H);
+		worst = m < worst ? m : worst;
+		held = h > held ? h : held;
+	}
+	free(a);
+	free(b);
+	free(real);
+	free(made);
+	bool ok = worst > held + 3;
+	printf("%s %s, a quarter and three quarters of the way: made %.2f dB at worst, nearest %.2f\n", ok ? "ok  " : "FAIL", name, worst, held);
+	return ok;
+}
+
 static bool measure(FrameGen *fg, FILE *clip, FILE *sent, int kind, int pictures, FILE *out, Score *s)
 {
 	size_t n = (size_t)W * H * 3 / 2;
@@ -241,7 +275,7 @@ static bool measure(FrameGen *fg, FILE *clip, FILE *sent, int kind, int pictures
 		ID3D11DeviceContext_UpdateSubresource(ctx, (ID3D11Resource *)upload, 0, NULL, f, W, 0);
 		if(!(ok = framegen_push(fg, upload, 0, W, H)))
 			break;
-		ID3D11Texture2D *t = framegen_make(fg);
+		ID3D11Texture2D *t = framegen_make(fg, 0.5f);
 		if(!t)
 			continue;
 		read_nv12(t, made);
@@ -322,6 +356,8 @@ int main(int argc, char **argv)
 			bool ok = measure(&fg, NULL, NULL, k, warp ? 7 : 25, NULL, &s) && s.made > s.held + more && s.made > s.mixed + more;
 			printf("%s %s: made %.2f dB (worst %.2f, worst parts %.2f), held %.2f, blended %.2f, %.2f ms on the card\n", ok ? "ok  " : "FAIL", names[k], s.made, s.worst, s.parts, s.held, s.mixed, fg.gpu_ms);
 			bad += !ok;
+			if(k == 0 || k == 1 || k == 3)
+				bad += !other_times(&fg, k, names[k]);
 		}
 	framegen_close(&fg);
 	return bad != 0;

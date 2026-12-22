@@ -81,8 +81,8 @@
 #define GRAPH_SECONDS 120
 
 enum { UI_NONE, UI_NAV0, UI_NAV1, UI_NAV2, UI_AUDIO, UI_VIDEO, UI_MUTE, UI_LOWER, UI_HK_MUTE, UI_DETAILS, UI_ADVANCED, UI_SIMPLE, UI_APPLY, UI_FIND, UI_LOGIN, UI_ACCOUNT_CLEAR, UI_PAIR, UI_REPAIR,
-	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_CONTROLLER, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_SHARPEN, UI_AUTO_QUALITY, UI_IDS,
-	UI_PRESET0 = 60, UI_RES0 = 68, UI_FPS0 = 74, UI_CODEC0 = 78, UI_LANG0 = 82, UI_MAX = 96 };
+	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_UPSCALE3, UI_SHARPEN, UI_AUTO_QUALITY, UI_IDS,
+	UI_PRESET0 = 60, UI_RES0 = 68, UI_FPS0 = 74, UI_CODEC0 = 78, UI_LANG0 = 82, UI_FG0 = 88, UI_MAX = 96 };
 // Two widgets with one number pull the same animation both ways, and both stop halfway
 _Static_assert(UI_IDS <= UI_PRESET0, "the widget numbers run into the presets");
 
@@ -881,24 +881,28 @@ static void page_play(void)
 	bool rtx = g.gpu_vendor == VENDOR_NVIDIA, look_changed = false;
 	float fy = cy + ch + 12, fh = 96 + 40 * open, fw = (UI_W - 48 - 36) / 4.0f, fx = 24;
 	wchar_t sub[64];
-	swprintf(sub, 64, L"%d → %d FPS", s.fps, s.fps * 2);
-	feature(UI_FRAMEGEN, fx, fy, fw, fh, L"\uEC4A", L"2x kare", s.framegen ? sub : L"Hareket daha akıcı olur", s.framegen != 0);
+	swprintf(sub, 64, L"%d → %d FPS", s.fps, s.fps * (s.framegen + 1));
+	wchar_t fg_name[32];
+	swprintf(fg_name, 32, tr(L"%dx kare"), (s.framegen ? s.framegen : s.framegen_last) + 1);
+	feature(UI_FRAMEGEN, fx, fy, fw, fh, L"\uEC4A", fg_name, s.framegen ? sub : L"Hareket daha akıcı olur", s.framegen != 0);
 	if(mouse_in(fx, fy, fw, fh))
-		ui.tip = L"Ekran kartı her iki kare arasına bir kare üretir: 30 FPS 60 gibi akar. Görüntüyü yaklaşık 17 ms geciktirir.";
+		ui.tip = L"Ekran kartı kareler arasına yenilerini üretir, hareket akıcı olur. 3x ve 4x için: Gelişmiş ayarlar.";
 	if(switch_toggle(UI_FRAMEGEN, fx + fw - 62, fy + 13, s.framegen != 0))
 	{
-		s.framegen = !s.framegen;
+		if(s.framegen)
+			s.framegen_last = s.framegen;
+		s.framegen = s.framegen ? 0 : s.framegen_last;
 		look_changed = true;
 	}
 	fx += fw + 12;
-	feature(UI_UPSCALE, fx, fy, fw, fh, L"\uE740", rtx && s.upscale != UPSCALE_FSR ? L"AI büyütme" : L"FSR büyütme",
-			s.upscale == UPSCALE_PLAIN ? L"Büyüyünce net kalır" : s.upscale == UPSCALE_RTX ? L"NVIDIA RTX yapay zekâsı" : L"AMD FSR", s.upscale != UPSCALE_PLAIN);
+	feature(UI_UPSCALE, fx, fy, fw, fh, L"\uE740", s.upscale != UPSCALE_FSR ? L"AI büyütme" : L"FSR büyütme",
+			s.upscale == UPSCALE_PLAIN ? L"Büyüyünce net kalır" : s.upscale == UPSCALE_RTX ? L"NVIDIA RTX yapay zekâsı" : s.upscale == UPSCALE_AI ? L"PS Stream yapay zekâsı" : L"AMD FSR", s.upscale != UPSCALE_PLAIN);
 	if(mouse_in(fx, fy, fw, fh))
 		ui.tip = rtx ? L"NVIDIA RTX yapay zekâsı görüntüyü pencereye büyütürken netleştirir. FSR için: Gelişmiş ayarlar."
-			: L"AMD FSR görüntüyü pencereye büyütürken kenarları netleştirir.";
+			: L"Uygulamanın kendi yapay zekâsı görüntüyü pencereye büyütürken netleştirir. FSR için: Gelişmiş ayarlar.";
 	if(switch_toggle(UI_UPSCALE, fx + fw - 62, fy + 13, s.upscale != UPSCALE_PLAIN))
 	{
-		s.upscale = s.upscale != UPSCALE_PLAIN ? UPSCALE_PLAIN : rtx ? UPSCALE_RTX : UPSCALE_FSR;
+		s.upscale = s.upscale != UPSCALE_PLAIN ? UPSCALE_PLAIN : rtx ? UPSCALE_RTX : UPSCALE_AI;
 		look_changed = true;
 	}
 	fx += fw + 12;
@@ -1048,7 +1052,7 @@ static bool settings_dirty(const Settings *a, const Settings *b)
 {
 	return a->res != b->res || a->fps != b->fps || a->kbps != b->kbps || a->h265 != b->h265 || a->hw != b->hw
 		|| a->framegen != b->framegen || a->upscale != b->upscale || a->ao_kbps != b->ao_kbps || a->loss_pct != b->loss_pct
-		|| a->no_controller != b->no_controller || a->wifi_opt != b->wifi_opt || a->autostart_audio != b->autostart_audio
+		|| a->wifi_opt != b->wifi_opt || a->autostart_audio != b->autostart_audio
 		|| a->win_start != b->win_start || a->tray != b->tray || a->auto_wake != b->auto_wake || a->gamepad != b->gamepad
 		|| a->reconnect != b->reconnect || a->hotkey_audio != b->hotkey_audio || a->hotkey_video != b->hotkey_video || a->hotkey_mute != b->hotkey_mute
 		|| strcmp(a->device, b->device) != 0;
@@ -1109,7 +1113,7 @@ static void page_settings_simple(void)
 	LeaveCriticalSection(&g.lock);
 	plain_switch(UI_GAMEPAD, L"PC'deki gamepad", pad_hint, x, y, w, &d->gamepad);
 	if(mouse_in(x, y, w, 50))
-		ui.tip = L"Açılınca PS5'e kumanda bildirilir, DualSense'in düşebilir. Back+Start PS tuşu, Back+Y dokunmatik yüzeydir";
+		ui.tip = L"PS5'e kol olarak bağlanır. Xbox kolunda Back+Start PS tuşu, Back+Y dokunmatik yüzeydir. DualSense'te hepsi kendi tuşunda";
 	y += 66;
 	plain_switch(UI_AUTOWAKE, L"PS5'i uyandır", L"Bağlanırken PS5 uykudaysa açılsın", x, y, w, &d->auto_wake);
 
@@ -1187,14 +1191,17 @@ static void page_settings(void)
 	row_label(L"Codec", L"H.265 aynı bitrate'te daha temizdir. H.264 daha uyumludur.", x, y, pw - 40);
 	chips_row(UI_CODEC0, codec_names, 2, &d->h265, cx, y, cw);
 	y += 42;
-	row_label(L"Donanımla çöz", L"Görüntüyü ekran kartı çözer, işlemci rahatlar. Açık kalması önerilir.", x, y, pw - 40);
-	if(switch_toggle(UI_HW, cx, y + 2, d->hw != 0))
-		d->hw = !d->hw;
-	switch_row(UI_FRAMEGEN, L"2x kare", L"Ekran kartı her iki kare arasına bir kare üretir: 30 FPS 60 gibi akar. Görüntüyü yaklaşık 17 ms geciktirir.", cx + 76, y, cw - 76, &d->framegen);
+	static const wchar_t *const fg_names[] = { L"Kapalı", L"2x", L"3x", L"4x" };
+	row_label(L"Kare üretme", L"Kareler arasına yenilerini üretir: 30 FPS'i 60, 90 veya 120 gibi akıtır. Ekranın o kadar Hz olmalı. 17-25 ms geciktirir.", x, y, pw - 40);
+	chips_row(UI_FG0, fg_names, 4, &d->framegen, cx, y, cw);
 	y += 42;
-	static const wchar_t *const upscale_names[] = { L"Kapalı", L"FSR", L"RTX AI" };
-	row_label(L"Büyütme", L"Görüntü pencereye büyütülürken netleşir. RTX AI yalnızca NVIDIA RTX kartlarda çalışır, FSR hepsinde.", x, y, pw - 40);
-	chips_row(UI_UPSCALE0, upscale_names, g.gpu_vendor == VENDOR_NVIDIA ? 3 : 2, &d->upscale, cx, y, cw);
+	// RTX sits between the others in the settings, and only NVIDIA cards have it
+	static const wchar_t *const upscale_names[] = { L"Kapalı", L"FSR", L"AI", L"RTX AI" };
+	static const int upscale_at[] = { UPSCALE_PLAIN, UPSCALE_FSR, UPSCALE_AI, UPSCALE_RTX };
+	int upscale_now = d->upscale == UPSCALE_AI ? 2 : d->upscale == UPSCALE_RTX ? 3 : d->upscale;
+	row_label(L"Büyütme", L"Görüntü pencereye büyütülürken netleşir. AI her ekran kartında çalışır, RTX AI yalnızca NVIDIA RTX'te. FSR en hafifi.", x, y, pw - 40);
+	chips_row(UI_UPSCALE0, upscale_names, g.gpu_vendor == VENDOR_NVIDIA ? 4 : 3, &upscale_now, cx, y, cw);
+	d->upscale = upscale_at[upscale_now];
 	y += 50;
 	heading(L"SADECE SES MODU", x, y);
 	y += 30;
@@ -1256,7 +1263,7 @@ static void page_settings(void)
 	text(t, ui.body, cx + cw - 80, y, 80, 30, C_TEXT, 2, 1);
 	y += 40;
 	switch_row(UI_RECONNECT, L"Yeniden bağlan", L"Bağlantı koparsa veya PS5 kapanırsa, PS5 dönene kadar tekrar dener.", x, y, col, &d->reconnect);
-	switch_row(UI_CONTROLLER, L"DualSense PS5'te", L"Açıkken PS5'e sanal kumanda bildirilmez, DualSense'in PS5'e bağlı kalması için. Bağlantı sorun çıkarırsa kapat.", x + col + 20, y, col, &d->no_controller);
+	switch_row(UI_HW, L"Donanımla çöz", L"Görüntüyü ekran kartı çözer, işlemci rahatlar. Açık kalması önerilir.", x + col + 20, y, col, &d->hw);
 	y += 46;
 	heading(L"KISAYOLLAR", x, y);
 	y += 28;
@@ -2972,14 +2979,14 @@ static DWORD WINAPI demo_main(void *arg)
 			}
 			// Every way of drawing in turn, while the window changes size
 			char looks[8] = "";
-			GetEnvironmentVariableA("PSSTREAM_TEST_LOOKS", looks, sizeof(looks)); // f 2x, s FSR, S always FSR, r RTX, w window size, d as if dragged
+			GetEnvironmentVariableA("PSSTREAM_TEST_LOOKS", looks, sizeof(looks)); // f 2x, s FSR, S always FSR, a the app's AI, r RTX, w window size, d as if dragged
 			if(looks[0] && count % 10 == 5)
 			{
 				int step = count / 10, up = step / 2 % 3;
 				EnterCriticalSection(&g.lock);
 				g.settings.framegen = strchr(looks, 'f') && step % 2;
 				g.settings.upscale = (up == UPSCALE_FSR && strchr(looks, 's')) || (up == UPSCALE_RTX && strchr(looks, 'r')) ? up
-					: strchr(looks, 'S') ? UPSCALE_FSR : UPSCALE_PLAIN;
+					: strchr(looks, 'S') ? UPSCALE_FSR : strchr(looks, 'a') ? UPSCALE_AI : UPSCALE_PLAIN;
 				LeaveCriticalSection(&g.lock);
 				// Its own window, as other test copies may be running
 				HWND video = NULL;

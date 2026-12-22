@@ -15,7 +15,7 @@
 // ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 //
-// Uses the shader compiler of framegen.c, so it's included after it.
+// Uses the shader compiler of framegen.c and the network of ai.c, so it's included after them.
 
 static const char fsr_hlsl[] =
 "cbuffer P : register(b0) { float2 src; float2 dst; float2 at; float sharp; float pad; };\n"
@@ -141,9 +141,10 @@ static bool fsr_open(Fsr *f, ID3D11Device *dev, ID3D11DeviceContext *ctx)
 }
 
 // Draws the RGB picture `in` of src_w x src_h into `out`, enlarged to fill dest, black around it, and
-// sharpened by `sharp` from 0 to 1. One that is dest's size already is only sharpened.
+// sharpened by `sharp` from 0 to 1. One that is dest's size already is only sharpened. With `ai` the network
+// enlarges it instead of EASU.
 // The caller holds the device's lock.
-static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h, ID3D11RenderTargetView *out, RECT dest, float sharp)
+static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h, ID3D11RenderTargetView *out, RECT dest, float sharp, Ai *ai)
 {
 	int w = dest.right - dest.left, h = dest.bottom - dest.top;
 	bool enlarge = src_w != w || src_h != h;
@@ -170,7 +171,15 @@ static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h,
 	ID3D11UnorderedAccessView *no_out = NULL;
 	ID3D11RenderTargetView *no_target = NULL;
 	ID3D11DeviceContext_UpdateSubresource(f->ctx, (ID3D11Resource *)f->params, 0, NULL, &p, 0, 0);
-	if(enlarge)
+	if(enlarge && ai)
+	{
+		if(!ai_enlarge(ai, in, src_w, src_h, f->big_out, w, h))
+		{
+			snprintf(f->error, sizeof(f->error), "%s", ai->error);
+			return false;
+		}
+	}
+	else if(enlarge)
 	{
 		ID3D11DeviceContext_CSSetShader(f->ctx, f->easu, NULL, 0);
 		ID3D11DeviceContext_CSSetConstantBuffers(f->ctx, 0, 1, &f->params);

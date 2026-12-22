@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.4.2"
+#define APP_VERSION "1.5.0"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -211,17 +211,17 @@ static const Resolution resolutions[] = {
 typedef struct {
 	int res, fps, kbps, h265, hw;
 	int ao_kbps; // audio only always asks for 360p, the least the PS5 accepts
-	int framegen; // draw a made picture between every two
+	int framegen, framegen_last; // how many made pictures to draw between every two, 0 for none, and how many it was when last on
 	int upscale; // UPSCALE_*
 	int sharpen; // 0 to 100, on top of it
 	int auto_quality; // pick the next connection's quality from how the last one went
-	int volume, buffer_ms, loss_pct, reconnect, no_controller, wifi_opt, autostart_audio, win_start, tray, auto_wake, gamepad;
+	int volume, buffer_ms, loss_pct, reconnect, wifi_opt, autostart_audio, win_start, tray, auto_wake, gamepad;
 	int hotkey_audio, hotkey_video, hotkey_mute; // HKM_GETHOTKEY format
 	char device[256]; // empty is the system default
 } Settings;
 
 // How the picture is enlarged to the window
-enum { UPSCALE_PLAIN, UPSCALE_FSR, UPSCALE_RTX };
+enum { UPSCALE_PLAIN, UPSCALE_FSR, UPSCALE_RTX, UPSCALE_AI };
 // A little of it brought RTX's 1080p picture closest to a real one, and more took it further away
 #define SHARPEN_DEFAULT 20
 
@@ -317,6 +317,7 @@ static struct {
 	volatile LONG settings_moved; // changed outside the UI, which has to take them over
 	volatile LONG video_made_fps10; // made pictures a second drawn between the PS5's own
 	UINT gpu_vendor; // PCI vendor of the graphics card that decodes video
+	volatile LONG framegen_now; // made pictures between every two right now
 	volatile LONG haptics_logged; // the first DualSense vibration of a session was logged
 	CRITICAL_SECTION pad_lock, sdl_lock;
 	wchar_t pad_name[64];
@@ -911,6 +912,7 @@ static int config_int(const char *key, int fallback, int min, int max);
 static void config_set_int(const char *key, int value);
 
 #include "framegen.c"
+#include "ai.c"
 #include "fsr.c"
 
 // Hardware-decoded frames stay on the graphics card: its video processor converts and scales them
@@ -944,6 +946,8 @@ typedef struct {
 	// With FSR the processor only turns the picture into RGB at its own size, and FSR draws it
 	Fsr fsr;
 	bool fsr_open, fsr_failed, by_fsr;
+	Ai ai; // the app's own network, in place of FSR's enlarging
+	bool ai_open, ai_failed;
 	ID3D11Texture2D *rgb;
 	ID3D11ShaderResourceView *rgb_in;
 	ID3D11RenderTargetView *target;
@@ -1176,6 +1180,8 @@ static void gpu_close(GpuView *v)
 	gpu_target_clear(v);
 	if(v->fsr_open)
 		fsr_close(&v->fsr);
+	if(v->ai_open)
+		ai_close(&v->ai);
 	gpu_views_clear(v);
 	if(v->crop)
 		ID3D11Texture2D_Release(v->crop);
@@ -1301,6 +1307,7 @@ static RECT gpu_fit(int src_w, int src_h, int out_w, int out_h)
 }
 
 #define VENDOR_NVIDIA 0x10de
+#define AI_MAX_MS 8.0 // half of the time between two pictures at 60 a second
 
 // On an RTX card the driver's Video Super Resolution enlarges the picture with the tensor cores and
 // cleans up the blocky, blurry parts compression leaves, instead of a plain stretch. A 720p stream on
@@ -1335,7 +1342,7 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 		v->prepared_upscale = v->upscale;
 		v->dest = gpu_fit(f->width, f->height, out_w, out_h);
 		// FSR only enlarges, but its sharpening goes on top of the others too when asked for
-		bool enlarge = v->upscale == UPSCALE_FSR && v->dest.right - v->dest.left > f->width;
+		bool enlarge = (v->upscale == UPSCALE_FSR || v->upscale == UPSCALE_AI) && v->dest.right - v->dest.left > f->width;
 		v->by_fsr = (enlarge || v->sharpen) && !v->fsr_failed;
 		v->rgb_w = enlarge ? f->width : v->dest.right - v->dest.left;
 		v->rgb_h = enlarge ? f->height : v->dest.bottom - v->dest.top;
@@ -1348,7 +1355,7 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 				CHIAKI_LOGW(&g.log, "FSR isn't available: %s", v->fsr.error);
 		}
 		if(v->by_fsr && enlarge)
-			CHIAKI_LOGI(&g.log, "FSR draws %dx%d at %ldx%ld", f->width, f->height, v->dest.right - v->dest.left, v->dest.bottom - v->dest.top);
+			CHIAKI_LOGI(&g.log, "%s draws %dx%d at %ldx%ld", v->upscale == UPSCALE_AI && !v->ai_failed ? "The app's AI" : "FSR", f->width, f->height, v->dest.right - v->dest.left, v->dest.bottom - v->dest.top);
 		gpu_target_clear(v);
 		if(v->vp)
 			ID3D11VideoProcessor_Release(v->vp);
@@ -1564,7 +1571,26 @@ static bool gpu_draw(GpuView *v, const AVFrame *f, ID3D11Texture2D *made, bool f
 		in = gpu_input(v, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]);
 	// On its own, 0.4 to 0.7 brought FSR closest to a real 1080p picture
 	float sharp = v->sharpen / 100.0f;
-	if(v->upscale == UPSCALE_FSR)
+	// The network draws edges sharp by itself. Until its shaders are ready, or where it can't run, FSR does it.
+	Ai *ai = NULL;
+	if(ok && v->by_fsr && v->upscale == UPSCALE_AI && !v->ai_failed && v->rgb_w < v->dest.right - v->dest.left && ai_ready())
+	{
+		if(!v->ai_open && !(v->ai_open = ai_open(&v->ai, v->hw->device, v->hw->device_context)))
+		{
+			v->ai_failed = true;
+			CHIAKI_LOGW(&g.log, "The app's AI isn't available, using FSR: %s", v->ai.error);
+		}
+		if(v->ai_open && v->ai.drawn > 60 && v->ai.gpu_ms > AI_MAX_MS)
+		{
+			v->ai_failed = true;
+			CHIAKI_LOGW(&g.log, "The app's AI takes %.1f ms for each picture on this graphics card, using FSR", v->ai.gpu_ms);
+			set_status(L"AI büyütme bu ekran kartına ağır geldi, FSR ile devam ediyor");
+		}
+		if(v->ai_open && v->ai.drawn == 300)
+			CHIAKI_LOGI(&g.log, "The app's AI takes %.1f ms for each picture", v->ai.gpu_ms);
+		ai = v->ai_open && !v->ai_failed ? &v->ai : NULL;
+	}
+	if(v->upscale == UPSCALE_FSR || (v->upscale == UPSCALE_AI && !ai))
 		sharp = 0.4f + sharp * 0.6f;
 	int at = -1;
 	if(in && v->wdev)
@@ -1581,7 +1607,7 @@ static bool gpu_draw(GpuView *v, const AVFrame *f, ID3D11Texture2D *made, bool f
 	{
 		D3D11_VIDEO_PROCESSOR_STREAM stream = { .Enable = TRUE, .pInputSurface = in };
 		ok = SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, at >= 0 && !v->by_fsr ? v->shared[at].out : v->out, 0, 1, &stream))
-			&& (!v->by_fsr || fsr_draw(&v->fsr, v->rgb_in, v->rgb_w, v->rgb_h, at >= 0 ? v->shared[at].target : v->target, v->dest, sharp));
+			&& (!v->by_fsr || fsr_draw(&v->fsr, v->rgb_in, v->rgb_w, v->rgb_h, at >= 0 ? v->shared[at].target : v->target, v->dest, sharp, ai));
 		if(at >= 0)
 			IDXGIKeyedMutex_ReleaseSync(v->shared[at].turn, 0);
 		else if(ok)
@@ -1759,14 +1785,17 @@ static double now_ms(void)
 	return t.QuadPart * 1000.0 / freq.QuadPart;
 }
 
-// A made picture is only worth drawing if the screen can show it: 60 a second on a 60 Hz screen
-static bool screen_fast_enough(HWND hwnd, double stream_fps)
+#define FG_MADE_MAX 3
+// How many made pictures the screen can show between every two: one at 30 a second on a 60 Hz screen, three on 120 Hz
+static int screen_room(HWND hwnd, double stream_fps)
 {
 	MONITORINFOEXW mi = { .cbSize = sizeof(mi) };
 	DEVMODEW mode = { .dmSize = sizeof(mode) };
-	if(!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&mi) || !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode))
-		return true;
-	return mode.dmDisplayFrequency <= 1 || mode.dmDisplayFrequency >= stream_fps * 1.6; // 0 and 1 mean "the default"
+	if(!GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&mi) || !EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode)
+		|| mode.dmDisplayFrequency <= 1) // 0 and 1 mean "the default"
+		return FG_MADE_MAX;
+	int room = (int)(mode.dmDisplayFrequency / stream_fps + 0.4) - 1;
+	return room < 0 ? 0 : room > FG_MADE_MAX ? FG_MADE_MAX : room;
 }
 
 // The graphics card may take this share of the time between two of the PS5's pictures
@@ -1842,10 +1871,14 @@ static DWORD WINAPI video_thread_main(void *arg)
 	double frame_ms = 1000.0 / (g.video_stream_fps ? g.video_stream_fps : 30);
 	bool window_shown = !g.test_hidden;
 	FrameGen fg;
-	bool fg_open = false, fg_failed = false, fg_screen = true, fg_said = false;
-	ID3D11Texture2D *made = NULL; // on screen between `before` and `last`, until real_at
+	bool fg_open = false, fg_failed = false;
+	int fg_screen = FG_MADE_MAX, fg_said = 0, fg_most = FG_MADE_MAX; // made pictures between two: the screen's limit, what the log says, and what this PC keeps up with
+	int made_i = 0, made_of = 1, made_id = 0; // the one on screen, out of how many, and a number of its own
+	double made_step = 0;
+	ID3D11Texture2D *made = NULL; // on screen between `before` and `last`, until real_at, when the next made one or `last` follows
 	double real_at = 0, popped_at = 0, fg_screen_at = -1e9, fg_capped_at = 0;
 	int fg_capped = 0; // stats windows in a row in which next to none were shown
+	int fg_short = 0; // and in which more than one between every two didn't fit
 	int fg_behind = 0; // and in which a slow card left out more than a quarter
 	int stat_made = 0;
 	while((renderer || on_gpu) && !g.video_stop)
@@ -1896,17 +1929,26 @@ static DWORD WINAPI video_thread_main(void *arg)
 		if(look.framegen && now_ms() - fg_screen_at > 2000)
 		{
 			fg_screen_at = now_ms();
-			fg_screen = !video_hwnd || screen_fast_enough(video_hwnd, 1000 / frame_ms);
+			fg_screen = video_hwnd ? screen_room(video_hwnd, 1000 / frame_ms) : FG_MADE_MAX;
 		}
 		if(!look.framegen)
+		{
 			fg_capped_at = 0; // switched off and on again tries anew
+			fg_most = FG_MADE_MAX;
+		}
 		else if(fg_capped_at && now_ms() - fg_capped_at > FG_CAPPED_REST_MS)
 			fg_capped_at = 0;
-		bool generate = look.framegen && on_gpu && !fg_failed && fg_screen && !fg_capped_at && g.want_video;
+		int generate = on_gpu && !fg_failed && !fg_capped_at && g.want_video ? look.framegen : 0;
+		generate = generate > fg_screen ? fg_screen : generate;
+		generate = generate > fg_most ? fg_most : generate;
 		if(generate != fg_said)
 		{
 			fg_said = generate;
-			CHIAKI_LOGI(&g.log, "Frame generation %s", generate ? "on: a made picture between every two" : !look.framegen ? "off"
+			g.framegen_now = generate;
+			if(generate)
+				CHIAKI_LOGI(&g.log, "Frame generation on: %d made picture%s between every two (%d asked for, the screen has room for %d)", generate, generate > 1 ? "s" : "", look.framegen, fg_screen);
+			else
+				CHIAKI_LOGI(&g.log, "Frame generation %s", !look.framegen ? "off"
 				: !fg_screen ? "off: this screen can't show twice the pictures" : fg_capped_at ? "off: the made pictures don't reach the screen" : "off for now");
 		}
 		SDL_Event e;
@@ -1995,6 +2037,17 @@ static DWORD WINAPI video_thread_main(void *arg)
 		{
 			made = NULL;
 			dirty = true;
+			// With more than one, the next is made only now. When a picture is already due, that one goes first.
+			if(made_i < made_of && !(queue_n > 1) && fg_open)
+			{
+				made_i++;
+				gpu.hw->lock(gpu.hw->lock_ctx);
+				made = framegen_make(&fg, (float)made_i / (made_of + 1));
+				gpu.hw->unlock(gpu.hw->lock_ctx);
+				real_at += made_step;
+				made_id++;
+				stat_made += made != NULL;
+			}
 		}
 		if(queue_n && now_ms() >= show_at && !made)
 		{
@@ -2054,7 +2107,7 @@ static DWORD WINAPI video_thread_main(void *arg)
 					if(!framegen_push(&fg, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1], f->width, f->height))
 						fg_failed = true;
 					else if(last && since < frame_ms * FG_GAP_PICTURES && queue_n < 2) // no time for more when behind
-						made = framegen_make(&fg);
+						made = framegen_make(&fg, 1.0f / (generate + 1));
 					gpu.hw->unlock(gpu.hw->lock_ctx);
 #ifdef PSSTREAM_TEST
 					char slow[16];
@@ -2074,7 +2127,11 @@ static DWORD WINAPI video_thread_main(void *arg)
 						fg_failed = true;
 						made = NULL;
 					}
-					real_at = popped + (show_at - popped) * 0.5 / (queue_n ? VIDEO_PACE_BEHIND_SHARE : VIDEO_PACE_SHARE);
+					made_i = 1;
+					made_of = generate;
+					made_id++;
+					made_step = (show_at - popped) / (generate + 1) / (queue_n ? VIDEO_PACE_BEHIND_SHARE : VIDEO_PACE_SHARE);
+					real_at = popped + made_step;
 					if(real_at > show_at)
 						real_at = show_at;
 					stat_made += made != NULL;
@@ -2132,10 +2189,10 @@ static DWORD WINAPI video_thread_main(void *arg)
 		{
 			double t0 = now_ms();
 			static AVFrame *shown;
-			static ID3D11Texture2D *shown_made;
-			bool fresh = last && (last != shown || made != shown_made);
+			static int shown_made;
+			bool fresh = last && (last != shown || (made ? made_id : 0) != shown_made);
 			shown = last;
-			shown_made = made;
+			shown_made = made ? made_id : 0;
 #ifdef PSSTREAM_TEST
 			if(fresh && !gpu.wdev)
 				test_picture_shown();
@@ -2203,6 +2260,14 @@ static DWORD WINAPI video_thread_main(void *arg)
 			// NVIDIA's "Max Frame Rate" at 60. Making them only cost time then, and pushed real ones out.
 			fg_capped = stat_made > 20 && on_screen * 4 < stat_made ? fg_capped + 1 : 0;
 			fg_behind = stat_made > 20 && fg.light && fg.gpu_ms > frame_ms * FG_GPU_SHARE && on_screen * 4 < stat_made * 3 ? fg_behind + 1 : 0;
+			// Three or two between every two ask more of the card and the screen than one: one fewer, then
+			fg_short = stat_made > 20 && generate > 1 && (on_screen * 4 < stat_made * 3 || fg.gpu_ms > frame_ms * 0.8 / (generate + 1)) ? fg_short + 1 : 0;
+			if(fg_short >= 2)
+			{
+				fg_most = generate - 1;
+				CHIAKI_LOGI(&g.log, "Frame generation goes down to %dx: %.1f ms for each picture, %ld of %d shown", fg_most + 1, fg.gpu_ms, (long)on_screen, stat_made);
+				fg_short = fg_capped = fg_behind = 0;
+			}
 			if(fg_behind >= 2 && fg_capped < 2)
 			{
 				fg_behind = 0;
@@ -2330,6 +2395,7 @@ static void video_stop(void)
 #define PAD_CHORD_DELAY_MS 120
 #define PAD_RUMBLE_MS 1000
 #define PAD_MAX_NAME 64
+#define PAD_REOPEN_MS 5000 // another program can hold a pad for itself for a while
 
 // Pads without a known mapping, mostly older DirectInput ones, usually follow this common layout.
 static void pad_add_generic_mapping(int index)
@@ -2409,13 +2475,20 @@ static int16_t pad_stronger(int16_t a, int b)
 // pressing a pair doesn't also press Share or Options. A quick tap ends before that moment is over, and
 // it used to be lost: Options did nothing unless held. It is now sent briefly once the button is let go.
 #define PAD_TAP_MS 80
-static void pad_apply_chords(uint32_t *buttons)
+static void pad_apply_chords(uint32_t *buttons, bool needed)
 {
 	static DWORD held_since, tap_until;
 	static bool held, passed, chord_used;
 	static uint32_t seen, tap, chord;
 	const uint32_t back = CHIAKI_CONTROLLER_BUTTON_SHARE, start = CHIAKI_CONTROLLER_BUTTON_OPTIONS, y = CHIAKI_CONTROLLER_BUTTON_PYRAMID;
 	DWORD now = GetTickCount();
+	// A PlayStation pad has both buttons itself, and its Options shouldn't wait for a pair
+	if(!needed)
+	{
+		held = false;
+		tap = 0;
+		return;
+	}
 	uint32_t pair = *buttons & (back | start);
 	if(pair && !held)
 	{
@@ -2791,13 +2864,53 @@ static void ds5_update(SDL_GameController **pads, bool live, bool fresh)
 	}
 }
 
+static bool pad_is_playstation(SDL_GameController *pad)
+{
+	SDL_GameControllerType type = SDL_GameControllerGetType(pad);
+	return type == SDL_CONTROLLER_TYPE_PS5 || type == SDL_CONTROLLER_TYPE_PS4;
+}
+
+// Fingers on the touchpad of a DualSense or DualShock 4, for the maps and menus that are swiped. The PS5
+// tells one touch from the next by its number, so each keeps its own until the finger is lifted.
+#define TOUCH_W 1920
+#define TOUCH_H 1079
+static void pad_touch(SDL_GameController **pads, ChiakiControllerState *state)
+{
+	static int8_t ids[CHIAKI_CONTROLLER_TOUCHES_MAX] = { -1, -1 };
+	static uint8_t next;
+	SDL_GameController *pad = NULL;
+	for(int i = 0; i < PAD_MAX && !pad; i++)
+		if(pads[i] && SDL_GameControllerGetNumTouchpads(pads[i]) > 0)
+			pad = pads[i];
+	for(int i = 0; i < CHIAKI_CONTROLLER_TOUCHES_MAX; i++)
+	{
+		Uint8 down = 0;
+		float x = 0, y = 0;
+		if(!pad || i >= SDL_GameControllerGetNumTouchpadFingers(pad, 0) || SDL_GameControllerGetTouchpadFinger(pad, 0, i, &down, &x, &y, NULL) != 0 || !down)
+		{
+			ids[i] = -1;
+			continue;
+		}
+		if(ids[i] < 0)
+		{
+			ids[i] = (int8_t)next;
+			next = (next + 1) & 0x7f;
+		}
+		state->touches[i].id = ids[i];
+		state->touches[i].x = (uint16_t)(SDL_clamp(x, 0.0f, 1.0f) * TOUCH_W);
+		state->touches[i].y = (uint16_t)(SDL_clamp(y, 0.0f, 1.0f) * TOUCH_H);
+	}
+}
+
 static DWORD WINAPI gamepad_main(void *arg)
 {
 	(void)arg;
 	SDL_GameController *pads[PAD_MAX] = { 0 };
 	bool sdl_on = false;
 	int devices_logged = -1;
-	SDL_JoystickID open_failed = -1; // tried once, so the log isn't flooded every poll
+	SDL_JoystickID open_failed = -1; // tried again every few seconds, so the log isn't flooded every poll
+	DWORD open_failed_at = 0;
+	bool pad_known[PAD_MAX] = { 0 };
 	while(!g.quit)
 	{
 		if(!settings_get().gamepad)
@@ -2871,19 +2984,23 @@ static DWORD WINAPI gamepad_main(void *arg)
 			bool known = false;
 			for(int i = 0; i < PAD_MAX; i++)
 				known = known || (pads[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(pads[i])) == id);
-			if(known || id == open_failed)
+			if(known || (id == open_failed && GetTickCount() - open_failed_at < PAD_REOPEN_MS))
 				continue;
-			if(!SDL_IsGameController(index))
+			bool known_pad = SDL_IsGameController(index);
+			if(!known_pad)
 				pad_add_generic_mapping(index);
 			for(int i = 0; i < PAD_MAX; i++)
 				if(!pads[i])
 				{
 					pads[i] = SDL_GameControllerOpen(index);
 					fresh = true;
+					pad_known[i] = known_pad;
 					if(!pads[i])
 					{
+						open_failed_at = GetTickCount();
+						if(open_failed != id)
+							CHIAKI_LOGW(&g.log, "Gamepad %s couldn't be opened: %s", SDL_JoystickNameForIndex(index), SDL_GetError());
 						open_failed = id;
-						CHIAKI_LOGW(&g.log, "Gamepad %s couldn't be opened: %s", SDL_JoystickNameForIndex(index), SDL_GetError());
 					}
 					break;
 				}
@@ -2894,6 +3011,7 @@ static DWORD WINAPI gamepad_main(void *arg)
 		ChiakiControllerState state;
 		chiaki_controller_state_set_idle(&state);
 		const char *name = "";
+		bool chords = true;
 		for(int i = 0; i < PAD_MAX; i++)
 		{
 			SDL_GameController *pad = pads[i];
@@ -2901,6 +3019,18 @@ static DWORD WINAPI gamepad_main(void *arg)
 				continue;
 			if(!name[0])
 				name = SDL_GameControllerName(pad) && SDL_GameControllerName(pad)[0] ? SDL_GameControllerName(pad) : "Gamepad";
+			// Wheels, keyboards and the like can show up as a joystick with an axis resting at one end, which
+			// held a stick to the side for good. One that isn't a known gamepad counts from its first press on.
+			if(!pad_known[i])
+			{
+				uint32_t pressed_on_it = 0;
+				pad_map_buttons(pad, &pressed_on_it);
+				if(!pressed_on_it)
+					continue;
+				pad_known[i] = true;
+			}
+			if(pad_is_playstation(pad))
+				chords = false;
 			pad_map_buttons(pad, &state.buttons);
 			int l2 = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) >> 7;
 			int r2 = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) >> 7;
@@ -2911,7 +3041,8 @@ static DWORD WINAPI gamepad_main(void *arg)
 			state.right_x = pad_stronger(state.right_x, SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX));
 			state.right_y = pad_stronger(state.right_y, SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
 		}
-		pad_apply_chords(&state.buttons);
+		pad_apply_chords(&state.buttons, chords);
+		pad_touch(pads, &state);
 		pad_set_name(name);
 
 		bool in_session = g.session_live && g.connected;
@@ -3184,8 +3315,8 @@ static bool session_start(bool video, const Settings *s, bool safe)
 	// the next ones on an undamaged one within 0.1 s, and the ones built on the broken frame are held
 	// back for up to a second (see DAMAGED_HOLD_MS) while a whole picture is asked for.
 	info.enable_idr_on_fec_failure = false;
-	// A gamepad on the PC needs the virtual controller the DualSense setting hides
-	info.disable_controller = s->no_controller && !s->gamepad;
+	// Without a gamepad on the PC there's no virtual controller, so the DualSense stays connected to the PS5
+	info.disable_controller = !s->gamepad;
 	// PS5 games turn a DualShock 4 away ("PS5 games can't be played with a DUALSHOCK 4"), and that is
 	// what the PS5 was told a PC pad is. Only the home screen and PS4 games took its presses. chiaki-ng
 	// always says DualSense for a PS5.
@@ -3695,7 +3826,7 @@ static void config_set(const char *key, const char *value);
 
 static bool stream_changed(const Settings *a, const Settings *b, bool video)
 {
-	if(a->loss_pct != b->loss_pct || a->no_controller != b->no_controller || a->gamepad != b->gamepad)
+	if(a->loss_pct != b->loss_pct || a->gamepad != b->gamepad)
 		return true;
 	if(!video)
 		return a->ao_kbps != b->ao_kbps;
@@ -4229,13 +4360,22 @@ static void config_load(void)
 	s->hw = config_int("hw", 1, 0, 1);
 	g.hevc_hw = s->hw && hevc_hw_supported();
 	g.gpu_vendor = gpu_vendor();
-	s->framegen = config_int("framegen", 0, 0, 1);
+	s->framegen = config_int("framegen", 0, 0, FG_MADE_MAX);
+	s->framegen_last = config_int("framegen_last", s->framegen ? s->framegen : 1, 1, FG_MADE_MAX);
 	s->sharpen = config_int("sharpen", SHARPEN_DEFAULT, 0, 100);
 	s->auto_quality = config_int("auto_quality", 0, 0, 1);
 	// RTX Video Super Resolution was always on where there is one, before there was a choice
-	s->upscale = config_int("upscale", g.gpu_vendor == VENDOR_NVIDIA ? UPSCALE_RTX : UPSCALE_PLAIN, UPSCALE_PLAIN, UPSCALE_RTX);
+	s->upscale = config_int("upscale", g.gpu_vendor == VENDOR_NVIDIA ? UPSCALE_RTX : UPSCALE_PLAIN, UPSCALE_PLAIN, UPSCALE_AI);
+	// FSR was the only choice on other cards before the app had a network of its own
+	if(config_int("upscale_v", 0, 0, 9) < 1)
+	{
+		if(s->upscale == UPSCALE_FSR && g.gpu_vendor != VENDOR_NVIDIA)
+			s->upscale = UPSCALE_AI;
+		config_set_int("upscale", s->upscale);
+		config_set_int("upscale_v", 1);
+	}
 	if(s->upscale == UPSCALE_RTX && g.gpu_vendor != VENDOR_NVIDIA)
-		s->upscale = UPSCALE_FSR;
+		s->upscale = UPSCALE_AI;
 	CHIAKI_LOGI(&g.log, "H.265 hardware decoding %s", g.hevc_hw ? "available, presets use it" : "not available, presets use H.264");
 	presets_follow_codec(s);
 	s->ao_kbps = config_int("ao_kbps", 500, 100, 2000);
@@ -4259,7 +4399,6 @@ static void config_load(void)
 		g.audio_target_ms = AUDIO_START_MAX_MS;
 	s->loss_pct = config_int("loss_pct", 5, 1, 20);
 	s->reconnect = config_int("reconnect", 1, 0, 1);
-	s->no_controller = config_int("no_controller", 1, 0, 1);
 	s->gamepad = config_int("gamepad", 0, 0, 1);
 	s->wifi_opt = config_int("wifi_opt", 1, 0, 1);
 	// Once, with 1.3.21's presets. Sound only asks the PS5 for a picture nobody sees, and at 2 Mbps it took
@@ -4299,6 +4438,7 @@ static void config_save_settings(const Settings *s)
 	config_set_int("h265", s->h265);
 	config_set_int("hw", s->hw);
 	config_set_int("framegen", s->framegen);
+	config_set_int("framegen_last", s->framegen ? s->framegen : s->framegen_last);
 	config_set_int("sharpen", s->sharpen);
 	config_set_int("auto_quality", s->auto_quality);
 	config_set_int("upscale", s->upscale);
@@ -4307,7 +4447,6 @@ static void config_save_settings(const Settings *s)
 	config_set_int("buffer_ms", s->buffer_ms);
 	config_set_int("loss_pct", s->loss_pct);
 	config_set_int("reconnect", s->reconnect);
-	config_set_int("no_controller", s->no_controller);
 	config_set_int("gamepad", s->gamepad);
 	config_set_int("wifi_opt", s->wifi_opt);
 	config_set_int("autostart_audio", s->autostart_audio);
