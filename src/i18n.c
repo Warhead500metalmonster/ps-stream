@@ -199,6 +199,7 @@ static const wchar_t *const english[][2] = {
 	{ L"Yeni ayarlarla yeniden bağlanıyor...", L"Reconnecting with new settings..." },
 	{ L"Ses kesiliyordu, sadece sesle yeniden bağlanıyor...", L"Sound kept breaking up, connecting again with sound only..." },
 	{ L"%dx kare", L"%dx frames" },
+	{ L"Daha çok kare gösterilemedi. NVIDIA veya AMD ayarlarında kare hızı sınırı varsa kaldır", L"More frames couldn't be shown. Remove a frame rate limit in the NVIDIA or AMD settings if there is one" },
 	{ L"Gamepad'in pili azaldı, şarja tak", L"The gamepad's battery is low, plug it in" },
 	{ L"Kare üretme", L"Made frames" },
 	{ L"PS Stream yapay zekâsı", L"PS Stream's own AI" },

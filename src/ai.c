@@ -2,13 +2,15 @@
 // this app on pictures that were made smaller and compressed with H.265 as a stream is, to give back the
 // originals: it draws edges sharp and leaves out much of what compression added. Six layers of 3x3, 16
 // values wide, look at the brightness of the small picture and make one of twice its width and height, which
-// is then fitted to the window. The colours are enlarged the plain way, as nobody sees the difference there.
+// is then fitted to the window. The colours follow that brightness: each pixel takes them from the small ones
+// beside it that are about as bright, so the colour of the sky doesn't run over the edge of a mountain.
 //
 // The numbers it learned are in ai_weights.h, made by scripts/ai_train.c. Included after framegen.c.
 
 #include "ai_weights.h" // AI_LAYERS, AI_WIDE, ai_scale[layer], ai_weights[]: per layer w[9][in][out], then b[out]
 
 static const char ai_hlsl[] =
+"#define SIDE 20\n" // how much brightness counts in choosing the colour
 "cbuffer P : register(b0) { float2 src; float2 dst; };\n"
 "cbuffer W : register(b1) { row_major float4x4 w[144]; float4 b[4]; };\n"
 "Texture2D<float4> T : register(t0);\n"
@@ -57,12 +59,17 @@ static const char ai_hlsl[] =
 "[numthreads(8,8,1)] void fitted(uint3 id : SV_DispatchThreadID) {\n"
 "  if(any(id.xy >= (uint2)dst)) return;\n"
 "  float2 at = (id.xy + 0.5) * src / dst - 0.5, by = (id.xy + 0.5) * 2 * src / dst - 0.5; int2 q = int2(floor(at)), r = int2(floor(by));\n"
-"  float4 wx = weigh(at.x - q.x), wy = weigh(at.y - q.y), vx = weigh(by.x - r.x), vy = weigh(by.y - r.y); float3 c = 0; float more = 0;\n"
+"  float4 wx = weigh(at.x - q.x), wy = weigh(at.y - q.y), vx = weigh(by.x - r.x), vy = weigh(by.y - r.y); float3 c = 0, s[16]; float more = 0;\n"
 "  [unroll] for(int y = 0; y < 4; y++) [unroll] for(int x = 0; x < 4; x++) {\n"
-"    c += T[clamp(q + int2(x, y) - 1, 0, int2(src) - 1)].rgb * wx[x] * wy[y];\n"
+"    s[y * 4 + x] = T[clamp(q + int2(x, y) - 1, 0, int2(src) - 1)].rgb; c += s[y * 4 + x] * wx[x] * wy[y];\n"
 "    more += Y[clamp(r + int2(x, y) - 1, 0, int2(src) * 2 - 1)] * vx[x] * vy[y];\n"
 "  }\n"
-"  OC[id.xy] = float4(saturate(c + more), 1);\n"
+"  float v = lum(c) + more, all = 0; float3 hue = 0;\n"
+"  [unroll] for(int i = 0; i < 16; i++) {\n"
+"    float2 o = float2(i % 4 - 1, i / 4 - 1) - (at - q); float l = lum(s[i]), k = exp(-dot(o, o) * 1.2 - abs(l - v) * SIDE) + 1e-6;\n"
+"    hue += k * (s[i] - l); all += k;\n"
+"  }\n"
+"  OC[id.xy] = float4(saturate(v + hue / all), 1);\n"
 "}\n";
 
 enum { AI_FIRST, AI_MIDDLE, AI_LAST, AI_FITTED, AI_SHADERS };

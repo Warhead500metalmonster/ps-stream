@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.6.0"
+#define APP_VERSION "1.6.1"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -1803,7 +1803,8 @@ static int screen_room(HWND hwnd, double stream_fps)
 }
 
 // The graphics card may take this share of the time between two of the PS5's pictures
-#define FG_GPU_SHARE 0.3
+#define FG_GPU_SHARE 0.42 // 0.3 sent a Radeon RX 9060 XT the light way at 1080p60 for 6.9 ms of 16.7
+#define FG_GPU_SHARE_BEHIND 0.3 // from here on a card that shows too few is taken to be too slow
 // Past that it does the light way, and only past this it stops: the made picture has to be done before the
 // PS5's own follows half a picture later. A card with little to do runs slowly and takes longer than it
 // could, so the time alone says little: an RX 9060 XT took 5.3 ms on 2026-12-22 and was switched off at 5.
@@ -2264,13 +2265,16 @@ static DWORD WINAPI video_thread_main(void *arg)
 			// A frame rate limit in the graphics driver does this: 0 of 52 a second were shown on 2026-12-22, with
 			// NVIDIA's "Max Frame Rate" at 60. Making them only cost time then, and pushed real ones out.
 			fg_capped = stat_made > 20 && on_screen * 4 < stat_made ? fg_capped + 1 : 0;
-			fg_behind = stat_made > 20 && fg.light && fg.gpu_ms > frame_ms * FG_GPU_SHARE && on_screen * 4 < stat_made * 3 ? fg_behind + 1 : 0;
+			fg_behind = stat_made > 20 && fg.light && fg.gpu_ms > frame_ms * FG_GPU_SHARE_BEHIND && on_screen * 4 < stat_made * 3 ? fg_behind + 1 : 0;
 			// Three or two between every two ask more of the card and the screen than one: one fewer, then
 			fg_short = stat_made > 20 && generate > 1 && (on_screen * 4 < stat_made * 3 || fg.gpu_ms > frame_ms * 0.8 / (generate + 1)) ? fg_short + 1 : 0;
 			if(fg_short >= 2)
 			{
 				fg_most = generate - 1;
 				CHIAKI_LOGI(&g.log, "Frame generation goes down to %dx: %.1f ms for each picture, %ld of %d shown", fg_most + 1, fg.gpu_ms, (long)on_screen, stat_made);
+				// The card had time to spare, so something else holds the pictures back, and it's worth a word
+				if(fg.gpu_ms < frame_ms * 0.4 / (generate + 1))
+					set_status(L"Daha çok kare gösterilemedi. NVIDIA veya AMD ayarlarında kare hızı sınırı varsa kaldır");
 				fg_short = fg_capped = fg_behind = 0;
 			}
 			if(fg_behind >= 2 && fg_capped < 2)
@@ -4829,13 +4833,18 @@ static int update_progress_cb(void *user, curl_off_t total, curl_off_t now, curl
 
 static void update_fail(const wchar_t *text, const char *why)
 {
-	CHIAKI_LOGE(&g.log, "Update failed: %s", why);
+	if(g.quit)
+		CHIAKI_LOGI(&g.log, "Update left for the next start, as the app is closing");
+	else
+		CHIAKI_LOGE(&g.log, "Update failed: %s", why);
 	wchar_t dir[MAX_PATH];
 	update_temp_dir(dir);
 	dir_delete(dir);
 	g.update_failed = 1;
 	g.update_busy = 0;
-	config_set_int("update_fails", config_int("update_fails", 0, 0, 100) + 1);
+	// Closing the app while it downloads is no failure: three of those stopped it from updating itself for good
+	if(!g.quit)
+		config_set_int("update_fails", config_int("update_fails", 0, 0, 100) + 1);
 	set_status(text);
 }
 

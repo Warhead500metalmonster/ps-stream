@@ -78,27 +78,32 @@ static const char fsr_hlsl[] =
 "float2 around(int2 p, int2 n) { float2 s = 0; [unroll] for(int y = -3; y <= 3; y++) [unroll] for(int x = -3; x <= 3; x++) s += G[clamp(p + int2(x, y), 0, n - 1)]; return s / 49; }\n"
 "[numthreads(8,8,1)] void follow(uint3 id : SV_DispatchThreadID) {\n"
 "  uint2 n; OG.GetDimensions(n.x, n.y); if(any(id.xy >= n)) return;\n"
-"  float2 m = around(id.xy, n); float v = max(m.y - m.x * m.x, 0), a = v / (v + 0.001); OG[id.xy] = float2(a, m.x * (1 - a));\n"
+"  float2 m = around(id.xy, n); float v = max(m.y - m.x * m.x, 0), a = v / (v + 0.0006); OG[id.xy] = float2(a, m.x * (1 - a));\n"
 "}\n"
 "[numthreads(8,8,1)] void even(uint3 id : SV_DispatchThreadID) {\n"
 "  uint2 n; OG.GetDimensions(n.x, n.y); if(any(id.xy >= n)) return;\n"
 "  OG[id.xy] = around(id.xy, n);\n"
 "}\n"
-"float3 enliven(float3 c, float2 uv) {\n"
+"float3 enliven(float3 c, float2 uv, float2 p) {\n"
 "  float2 g = G.SampleLevel(lin, uv, 0); float v = bright(c), light = saturate(g.x * v + g.y), fine = v - light;\n"
 // Lit places get brighter and shadows a little deeper, but the dark ones stay as they are, so what hides in
 // them can still be seen. Black and white stay too.
 "  float k = light - 0.3, to = light + vivid * light * (1 - light) * k * (k > 0 ? 0.9 : 0.9 * smoothstep(0.03, 0.2, light));\n"
-// The faintest texture is mostly what compression left, and isn't brought out
-"  to += fine * (1 + 0.9 * vivid * smoothstep(0.002, 0.016, abs(fine)) * (1 - smoothstep(0.1, 0.3, abs(fine))));\n"
+// The faintest texture is mostly what compression left, and isn't brought out. What shines on a lit surface
+// gains the most, then the creases that lie in shade, which is where a surface shows what it's made of.
+"  float shine = fine > 0 ? 1 + 0.7 * smoothstep(0.25, 0.6, light) : 1.15 * smoothstep(0.02, 0.12, light);\n"
+"  to += fine * (1 + 1.1 * vivid * shine * smoothstep(0.002, 0.016, abs(fine)) * (1 - smoothstep(0.1, 0.35, abs(fine))));\n"
 "  float3 o = c * clamp(max(to, 0) / max(v, 0.004), 0.5, 1.8);\n"
 // Pale colours gain more than strong ones, and skin, between red and yellow, less
 "  float hi = max(o.r, max(o.g, o.b)), lo = min(o.r, min(o.g, o.b)), sat = hi > 0 ? (hi - lo) / hi : 0;\n"
 "  float skin = saturate(1 - abs((o.g - o.b) / max(hi - lo, 0.001) - 0.4) * 2.5) * (o.r >= o.g && o.g >= o.b);\n"
-"  float y = bright(o); o = y + (o - y) * (1 + 0.45 * vivid * (1 - sat) * (1 - 0.6 * skin));\n"
+"  float y = bright(o); o = y + (o - y) * (1 + 0.7 * vivid * (1 - sat) * (1 - 0.6 * skin) * smoothstep(0.02, 0.1, sat));\n"
 // Whatever leaves the range is pulled back towards grey, which keeps its hue
 "  float over = max(o.r, max(o.g, o.b)); if(over > 1 && over > y) o = y < 1 ? y + (o - y) * (1 - y) / (over - y) : 1;\n"
-"  return saturate(o);\n"
+// More contrast would show the steps between shades in a sky, so half a step of noise hides them. Black and
+// white have none.
+"  float grain = frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715)))) - 0.5;\n"
+"  return saturate(o + grain / 255 * smoothstep(0, 0.02, y) * smoothstep(1, 0.98, y));\n"
 "}\n"
 
 "float4 cover(uint v : SV_VertexID) : SV_Position { return float4(v == 1 ? 3 : -1, v == 2 ? -3 : 1, 0, 1); }\n"
@@ -114,7 +119,7 @@ static const char fsr_hlsl[] =
 "  float range = max(max(max(bl, dl), max(el, fl)), hl) - min(min(min(bl, dl), min(el, fl)), hl);\n"
 "  lobe *= 1 - 0.5 * saturate(abs(0.25 * (bl + dl + fl + hl) - el) / max(range, 1e-4));\n"
 "  float3 o = (lobe * (b + d + h + f) + e) / (4 * lobe + 1);\n"
-"  return float4(vivid > 0 ? enliven(saturate(o), (p + 0.5) / dst) : o, 1);\n"
+"  return float4(vivid > 0 ? enliven(saturate(o), (p + 0.5) / dst, p) : o, 1);\n"
 "}\n";
 
 typedef struct {
