@@ -24,9 +24,9 @@ def data_dir(name, **settings):
     return d
 
 
-def run(d, seconds, **env):
+def run(d, seconds, *args, **env):
     full = dict(os.environ, PSSTREAM_TEST_DIR=d, **env)
-    p = subprocess.Popen([exe], env=full)
+    p = subprocess.Popen([exe, *args], env=full)
     try:
         p.wait(seconds)
     except subprocess.TimeoutExpired:
@@ -186,9 +186,23 @@ def test_wifi_other_network():
     return moved and joined and flagged and back, f'channel move {moved}, other network {joined}, flagged {flagged}, cleared {back}'
 
 
+
+def test_dualsense():
+    # A made-up DualSense gets the triggers and vibration the PS5 sends: once with its sound device, as on a
+    # cable, and once without, as on Bluetooth. SDL's dummy driver keeps it silent.
+    detail, good = [], True
+    for name, device in (('cable', 'System audio output device'), ('bluetooth', 'none such')):
+        log = run(data_dir(f'dualsense-{name}', gamepad=1), 30, '--dualsense-test', SDL_AUDIODRIVER='dummy', PSSTREAM_TEST_HAPTICS=device)
+        right, wrong = log.count('[dualsense]') and log.count(': ok'), log.count(': WRONG')
+        as_meant = ('haptics device yes' if name == 'cable' else 'haptics device no') in log
+        good = good and '[dualsense] done' in log and not wrong and as_meant
+        detail.append(f'{name} {right} right, {wrong} wrong')
+    return good, ', '.join(detail)
+
+
 failed = 0
 for test in (test_crash, test_in_use_retried, test_drop_retried, test_hidden_video_lightened, test_loop_restarted,
-             test_no_answer_retried_fast, test_wifi_other_network):
+             test_no_answer_retried_fast, test_wifi_other_network, test_dualsense):
     ok, detail = test()
     print(f'{"ok  " if ok else "FAIL"} {test.__name__}: {detail}', flush=True)
     failed += not ok

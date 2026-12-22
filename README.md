@@ -93,7 +93,7 @@ Opening the app while it updates does nothing: the update opens it when it's don
 - Windows only.
 - Waking the PS5 needs the console's option to turn on over the network, and hasn't been tested on a real console yet.
 - Local network only.
-- Gamepad support is off by default and hasn't been tested on a real console yet. Turning it on announces a controller to the PS5, which can drop a DualSense connected to it. Gyro and the rest of the touchpad aren't supported.
+- Gamepad support is off by default. Turning it on announces a controller to the PS5, which can drop a DualSense connected to it. With a DualSense, the adaptive triggers work too, and on a USB cable so do its haptics; on Bluetooth the haptics become plain vibration. Gyro and the rest of the touchpad aren't supported.
 - The PS5 sends some video even in audio-only mode, so the network use doesn't reach zero.
 - 360p is the lowest resolution. A PS5 refused 144p when tested.
 - Rates below 2 Mbps are outside what chiaki-ng offers. If the console refuses one, the app falls back to 2 Mbps.

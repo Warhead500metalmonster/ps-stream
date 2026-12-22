@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.4.1"
+#define APP_VERSION "1.4.2"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -252,6 +252,7 @@ static struct {
 	long long log_bytes;
 	ChiakiLog log;
 	bool test_hidden;
+	volatile LONG test_pad_live; // the DualSense test acts as if there were a session
 	const char *test_video_shot;
 
 	bool pairing;
@@ -2524,6 +2525,272 @@ static void pad_test_script(void)
 }
 #endif
 
+// ---------- DualSense ----------
+
+// What a DualSense takes over USB or Bluetooth, laid out as in SDL's testgamecontroller.c (zlib license) and
+// chiaki-ng. SDL adds what Bluetooth needs around it.
+typedef struct {
+	Uint8 enable1, enable2, rumble_right, rumble_left, volume[3], audio, mic_light, mute;
+	Uint8 right_trigger[11], left_trigger[11];
+	Uint8 unknown1[4], power, unknown2, enable3, unknown3[2], led_anim, led_brightness, pad_lights, led[3];
+} Ds5Effects;
+_Static_assert(sizeof(Ds5Effects) == 47, "the DualSense reads this by position");
+
+#define DS5_TRIGGER_OFF 0x05
+
+static SRWLOCK ds5_lock = SRWLOCK_INIT; // for the state below
+static Uint8 ds5_left[11] = { DS5_TRIGGER_OFF }, ds5_right[11] = { DS5_TRIGGER_OFF };
+static Uint8 ds5_power; // how much the vibration (low half) and triggers (high half) are held back, as set on the PS5
+static bool ds5_haptics_off, ds5_triggers_off, ds5_triggers_logged;
+static volatile LONG ds5_changed;
+
+static void ds5_triggers_set(Uint8 left_type, const Uint8 *left, Uint8 right_type, const Uint8 *right)
+{
+	AcquireSRWLockExclusive(&ds5_lock);
+	if(ds5_left[0] != left_type || ds5_right[0] != right_type || memcmp(ds5_left + 1, left, 10) != 0 || memcmp(ds5_right + 1, right, 10) != 0)
+	{
+		ds5_left[0] = left_type;
+		ds5_right[0] = right_type;
+		memcpy(ds5_left + 1, left, 10);
+		memcpy(ds5_right + 1, right, 10);
+		ds5_changed = 1;
+	}
+	bool first = !ds5_triggers_logged && (left_type != DS5_TRIGGER_OFF || right_type != DS5_TRIGGER_OFF);
+	ds5_triggers_logged = ds5_triggers_logged || first;
+	ReleaseSRWLockExclusive(&ds5_lock);
+	if(first)
+		CHIAKI_LOGI(&g.log, "The game uses the adaptive triggers (kinds %#x and %#x)", left_type, right_type);
+}
+
+// The strength set on the PS5 under Accessories, which it leaves to the controller to apply
+static void ds5_intensity_set(bool triggers, ChiakiDualSenseEffectIntensity intensity)
+{
+	Uint8 held = intensity == Off ? 0xf : intensity == Weak ? (triggers ? 0x9 : 0x3) : intensity == Medium ? (triggers ? 0x6 : 0x2) : 0;
+	AcquireSRWLockExclusive(&ds5_lock);
+	if(triggers)
+	{
+		ds5_power = (Uint8)((ds5_power & 0x0f) | held << 4);
+		ds5_triggers_off = intensity == Off;
+	}
+	else
+	{
+		ds5_power = (Uint8)((ds5_power & 0xf0) | held);
+		ds5_haptics_off = intensity == Off;
+	}
+	ds5_changed = 1;
+	ReleaseSRWLockExclusive(&ds5_lock);
+}
+
+static void ds5_reset(void)
+{
+	static const Uint8 none[10] = { 0 };
+	ds5_triggers_set(DS5_TRIGGER_OFF, none, DS5_TRIGGER_OFF, none);
+	ds5_intensity_set(true, Strong);
+	ds5_intensity_set(false, Strong);
+	ds5_triggers_logged = false;
+}
+
+static bool pad_is_ds5(SDL_GameController *pad)
+{
+	return SDL_GameControllerGetType(pad) == SDL_CONTROLLER_TYPE_PS5;
+}
+
+static bool ds5_send(SDL_GameController *pad)
+{
+	static const Uint8 off[11] = { DS5_TRIGGER_OFF };
+	Ds5Effects e = { 0 };
+	e.enable1 = 0x04 | 0x08; // both triggers, and nothing else, so the light and a running rumble stay as they are
+	e.enable2 = 0x40; // the power byte
+	AcquireSRWLockShared(&ds5_lock);
+	memcpy(e.left_trigger, ds5_triggers_off ? off : ds5_left, 11);
+	memcpy(e.right_trigger, ds5_triggers_off ? off : ds5_right, 11);
+	e.power = ds5_power;
+	ReleaseSRWLockShared(&ds5_lock);
+	return SDL_GameControllerSendEffect(pad, &e, sizeof(e)) == 0;
+}
+
+// On a cable a DualSense is also a sound device with four channels, and the last two are its vibration
+// motors. The PS5 sends them as sound at 3000 Hz, and the device plays at 48000.
+#define HAPTICS_UP 16
+#define HAPTICS_PIECE_MAX 240
+#define HAPTICS_LEAD_MS 20 // let in before the first piece, so one that comes a little late leaves no hole
+#define HAPTICS_QUEUE_MAX_MS 80 // felt later than this, a vibration no longer fits the picture
+#define HAPTICS_TRY_MS 3000
+#define HAPTICS_TRIES 5
+#define HAPTICS_BYTES_PER_MS (48 * 4 * (int)sizeof(int16_t))
+static SRWLOCK haptics_lock = SRWLOCK_INIT; // for the device
+static SDL_AudioDeviceID haptics_dev;
+static int16_t haptics_last[2];
+static volatile LONG haptics_opening, haptics_wanted;
+
+// Up to 48000 Hz in straight lines from the piece before on, into the last two of four channels
+static size_t haptics_make(const uint8_t *buf, size_t count, int16_t last[2], int16_t *out)
+{
+	for(size_t i = 0; i < count; i++)
+	{
+		int16_t next[2];
+		memcpy(next, buf + i * sizeof(next), sizeof(next));
+		for(int k = 1; k <= HAPTICS_UP; k++, out += 4)
+		{
+			out[0] = out[1] = 0; // its speaker
+			for(int c = 0; c < 2; c++)
+				out[2 + c] = (int16_t)(last[c] + (next[c] - last[c]) * k / HAPTICS_UP);
+		}
+		memcpy(last, next, sizeof(next));
+	}
+	return count * HAPTICS_UP * 4;
+}
+
+// False when there's no such device, and the vibration has to go out as rumble
+static bool haptics_play(const uint8_t *buf, size_t count)
+{
+	static int16_t out[HAPTICS_PIECE_MAX * HAPTICS_UP * 4];
+	static const int16_t lead[HAPTICS_LEAD_MS * 48 * 4];
+	bool playing = false;
+	AcquireSRWLockExclusive(&haptics_lock);
+	if(haptics_dev && count <= HAPTICS_PIECE_MAX && SDL_GetAudioDeviceStatus(haptics_dev) != SDL_AUDIO_STOPPED)
+	{
+		playing = true;
+		Uint32 queued = SDL_GetQueuedAudioSize(haptics_dev);
+		if(!queued)
+			SDL_QueueAudio(haptics_dev, lead, sizeof(lead));
+		if(queued <= HAPTICS_QUEUE_MAX_MS * HAPTICS_BYTES_PER_MS)
+			SDL_QueueAudio(haptics_dev, out, (Uint32)(haptics_make(buf, count, haptics_last, out) * sizeof(int16_t)));
+	}
+	ReleaseSRWLockExclusive(&haptics_lock);
+	return playing;
+}
+
+static void haptics_close(void)
+{
+	AcquireSRWLockExclusive(&haptics_lock);
+	SDL_AudioDeviceID dev = haptics_dev;
+	haptics_dev = 0;
+	ReleaseSRWLockExclusive(&haptics_lock);
+	if(dev)
+		SDL_CloseAudioDevice(dev);
+}
+
+// On a thread of its own, as opening a sound device can take seconds and the pad's buttons can't wait
+static DWORD WINAPI haptics_open_main(void *arg)
+{
+	(void)arg;
+	const char *wanted = "Wireless Controller"; // "DualSense Wireless Controller", and without DualSense on older drivers
+	bool any = false;
+#ifdef PSSTREAM_TEST
+	char test[128];
+	if(GetEnvironmentVariableA("PSSTREAM_TEST_HAPTICS", test, sizeof(test)))
+	{
+		wanted = test;
+		any = true;
+	}
+#endif
+	SDL_AudioDeviceID dev = 0;
+	int n = SDL_GetNumAudioDevices(0);
+	for(int i = 0; i < n && !dev; i++)
+	{
+		char name[256];
+		const char *found = SDL_GetAudioDeviceName(i, 0);
+		snprintf(name, sizeof(name), "%s", found ? found : "");
+		if(!strstr(name, wanted))
+			continue;
+		// A DualShock 4 has a like name but two channels, which would play the vibration as noise
+		SDL_AudioSpec has = { 0 };
+		if(!any && (SDL_GetAudioDeviceSpec(i, 0, &has) != 0 || has.channels != 4))
+		{
+			CHIAKI_LOGI(&g.log, "DualSense sound device has %d channels, not 4: vibration stays rumble", has.channels);
+			continue;
+		}
+		SDL_AudioSpec want = { 0 };
+		want.freq = 48000;
+		want.format = AUDIO_S16SYS;
+		want.channels = 4;
+		want.samples = 480;
+		dev = SDL_OpenAudioDevice(name, 0, &want, NULL, 0);
+		if(dev)
+			CHIAKI_LOGI(&g.log, "DualSense haptics on: %s", name);
+		else
+			CHIAKI_LOGW(&g.log, "DualSense haptics couldn't be opened: %s", SDL_GetError());
+	}
+	if(dev)
+	{
+		SDL_PauseAudioDevice(dev, 0);
+		AcquireSRWLockExclusive(&haptics_lock);
+		if(haptics_wanted && !haptics_dev)
+		{
+			haptics_dev = dev;
+			memset(haptics_last, 0, sizeof(haptics_last));
+			dev = 0;
+		}
+		ReleaseSRWLockExclusive(&haptics_lock);
+		if(dev) // the pad or the session went away meanwhile
+			SDL_CloseAudioDevice(dev);
+	}
+	InterlockedExchange(&haptics_opening, 0);
+	return 0;
+}
+
+// Called at every poll: sends the triggers when they change, and keeps the haptics device open while there's
+// a session and a DualSense. `fresh` says a pad was just opened.
+static void ds5_update(SDL_GameController **pads, bool live, bool fresh)
+{
+	static bool was_live, told;
+	static int tries;
+	static DWORD tried_at;
+	bool here = false;
+	for(int i = 0; i < PAD_MAX; i++)
+		here = here || (pads[i] && pad_is_ds5(pads[i]));
+	if(was_live && !live)
+		ds5_reset(); // a trigger left stiff would stay so in every other game
+	if(live != was_live || fresh)
+	{
+		tries = 0;
+		tried_at = GetTickCount() - HAPTICS_TRY_MS;
+	}
+	if(live && !was_live)
+	{
+		told = false;
+		ds5_changed = 1; // also takes the motors back from rumble, which the haptics need
+	}
+	was_live = live;
+	if(InterlockedExchange(&ds5_changed, 0) || (fresh && live))
+		for(int i = 0; i < PAD_MAX; i++)
+			if(pads[i] && pad_is_ds5(pads[i]))
+			{
+				bool sent = ds5_send(pads[i]);
+				if(live && !told)
+				{
+					told = true;
+					if(sent)
+						CHIAKI_LOGI(&g.log, "Adaptive triggers ready on the DualSense");
+					else
+						CHIAKI_LOGW(&g.log, "Adaptive triggers don't work on this DualSense: %s", SDL_GetError());
+				}
+			}
+
+	bool want = live && here;
+	InterlockedExchange(&haptics_wanted, want);
+	AcquireSRWLockShared(&haptics_lock);
+	SDL_AudioDeviceID dev = haptics_dev;
+	ReleaseSRWLockShared(&haptics_lock);
+	if(dev && (!want || SDL_GetAudioDeviceStatus(dev) == SDL_AUDIO_STOPPED))
+	{
+		haptics_close();
+		dev = 0;
+	}
+	// Windows lists the sound device a moment after the pad itself. On Bluetooth there is none.
+	if(want && !dev && tries < HAPTICS_TRIES && GetTickCount() - tried_at >= HAPTICS_TRY_MS && !InterlockedExchange(&haptics_opening, 1))
+	{
+		tries++;
+		tried_at = GetTickCount();
+		HANDLE thread = CreateThread(NULL, 0, haptics_open_main, NULL, 0, NULL);
+		if(thread)
+			CloseHandle(thread);
+		else
+			InterlockedExchange(&haptics_opening, 0);
+	}
+}
+
 static DWORD WINAPI gamepad_main(void *arg)
 {
 	(void)arg;
@@ -2537,6 +2804,7 @@ static DWORD WINAPI gamepad_main(void *arg)
 		{
 			if(sdl_on)
 			{
+				ds5_update(pads, false, false);
 				for(int i = 0; i < PAD_MAX; i++)
 					if(pads[i])
 						SDL_GameControllerClose(pads[i]);
@@ -2596,6 +2864,7 @@ static DWORD WINAPI gamepad_main(void *arg)
 				SDL_GameControllerClose(pads[i]);
 				pads[i] = NULL;
 			}
+		bool fresh = false;
 		for(int index = 0; index < SDL_NumJoysticks(); index++)
 		{
 			SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(index);
@@ -2610,6 +2879,7 @@ static DWORD WINAPI gamepad_main(void *arg)
 				if(!pads[i])
 				{
 					pads[i] = SDL_GameControllerOpen(index);
+					fresh = true;
 					if(!pads[i])
 					{
 						open_failed = id;
@@ -2644,6 +2914,11 @@ static DWORD WINAPI gamepad_main(void *arg)
 		pad_apply_chords(&state.buttons);
 		pad_set_name(name);
 
+		bool in_session = g.session_live && g.connected;
+#ifdef PSSTREAM_TEST
+		in_session = in_session || g.test_pad_live;
+#endif
+		ds5_update(pads, in_session, fresh);
 		if(InterlockedExchange(&g.rumble_new, 0))
 			for(int i = 0; i < PAD_MAX; i++)
 				if(pads[i])
@@ -2681,6 +2956,9 @@ static DWORD WINAPI gamepad_main(void *arg)
 		}
 		SDL_Delay(live ? PAD_POLL_MS : PAD_IDLE_POLL_MS);
 	}
+	ds5_update(pads, false, false);
+	for(int waited = 0; haptics_opening && waited < 1500; waited += 10)
+		Sleep(10); // SDL shuts down after this
 	for(int i = 0; i < PAD_MAX; i++)
 		if(pads[i])
 			SDL_GameControllerClose(pads[i]);
@@ -2781,6 +3059,13 @@ static void session_event_cb(ChiakiEvent *event, void *user)
 			g.rumble_ms = PAD_RUMBLE_MS;
 			g.rumble_new = 1;
 			break;
+		case CHIAKI_EVENT_TRIGGER_EFFECTS:
+			ds5_triggers_set(event->trigger_effects.type_left, event->trigger_effects.left, event->trigger_effects.type_right, event->trigger_effects.right);
+			break;
+		case CHIAKI_EVENT_TRIGGER_INTENSITY:
+		case CHIAKI_EVENT_HAPTIC_INTENSITY:
+			ds5_intensity_set(event->type == CHIAKI_EVENT_TRIGGER_INTENSITY, event->intensity);
+			break;
 		case CHIAKI_EVENT_QUIT:
 			g.quit_reason = event->quit.reason;
 			CHIAKI_LOGI(&g.log, "Session quit: %s (%s)", chiaki_quit_reason_string(event->quit.reason),
@@ -2824,8 +3109,6 @@ static void host_set(const char *host)
 // Each haptics piece covers 10 ms; a little longer keeps a steady vibration from stuttering
 #define HAPTICS_RUMBLE_MS 60
 
-// A DualSense gets its vibration as a sound wave rather than rumble commands. An Xbox or other pad can
-// only rumble, so the wave's loudness on each side becomes the rumble strength, as chiaki-ng does it.
 // The PS5 blanks what it won't stream, like some cutscenes and menus, and says so. With nothing set
 // for this, chiaki called an empty pointer and the app crashed (GTA 6, 2026-11-24 01:24).
 static void cant_display_cb(void *user, bool cant_display)
@@ -2837,6 +3120,9 @@ static void cant_display_cb(void *user, bool cant_display)
 			: (g.want_video ? L"Bağlandı. Görüntü açık" : L"Bağlandı. Ses açık"));
 }
 
+// A DualSense gets its vibration as a sound wave rather than rumble commands, and one on a cable plays it.
+// An Xbox or other pad, or a DualSense on Bluetooth, can only rumble, so the wave's loudness on each side
+// becomes the rumble strength, as chiaki-ng does it.
 static void haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 {
 	(void)user;
@@ -2844,6 +3130,13 @@ static void haptics_frame_cb(uint8_t *buf, size_t buf_size, void *user)
 	if(buf_size < sample || buf_size % sample)
 		return;
 	size_t count = buf_size / sample;
+	AcquireSRWLockShared(&ds5_lock);
+	bool off = ds5_haptics_off;
+	ReleaseSRWLockShared(&ds5_lock);
+	if(off)
+		return;
+	if(haptics_play(buf, count))
+		return;
 	uint32_t sum_l = 0, sum_r = 0;
 	for(size_t i = 0; i < count; i++)
 	{

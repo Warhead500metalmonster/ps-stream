@@ -3114,6 +3114,149 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 	PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
 	return 0;
 }
+
+// A made-up DualSense takes what the PS5 sends for the triggers and vibration, with no real one and, with
+// SDL_AUDIODRIVER=dummy, no sound. PSSTREAM_TEST_HAPTICS names the sound device to take for its own.
+static struct { volatile LONG sent, rumbles; Uint8 last[47]; } fake_ds5;
+
+static int SDLCALL fake_ds5_effect(void *user, const void *data, int size)
+{
+	(void)user;
+	if(size == sizeof(fake_ds5.last))
+	{
+		memcpy(fake_ds5.last, data, size);
+		InterlockedIncrement(&fake_ds5.sent);
+	}
+	return 0;
+}
+
+static int SDLCALL fake_ds5_rumble(void *user, Uint16 low, Uint16 high)
+{
+	(void)user;
+	if(low || high)
+		InterlockedIncrement(&fake_ds5.rumbles);
+	return 0;
+}
+
+static void ds5_check(const char *what, bool ok)
+{
+	CHIAKI_LOGI(&g.log, "[dualsense] %s: %s", what, ok ? "ok" : "WRONG");
+}
+
+static bool ds5_got(const Uint8 *left, const Uint8 *right, Uint8 power)
+{
+	// By position: what's switched on, right trigger at 10, left at 21, power at 36
+	return fake_ds5.last[0] == 0x0c && fake_ds5.last[1] == 0x40 && memcmp(fake_ds5.last + 10, right, 11) == 0
+		&& memcmp(fake_ds5.last + 21, left, 11) == 0 && fake_ds5.last[36] == power;
+}
+
+static DWORD WINAPI ds5_test_main(void *arg)
+{
+	(void)arg;
+	static const Uint8 off[11] = { 0x05 }, left[11] = { 0x21, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }, right[11] = { 0x26, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 };
+
+	// The conversion: a 100 Hz wave in pieces of 10 ms stays one wave, on the last two channels only
+	static int16_t in[30 * 2], out[30 * HAPTICS_UP * 4];
+	int16_t last[2] = { 0, 0 };
+	double worst = 0;
+	bool quiet = true;
+	for(int piece = 0; piece < 20; piece++)
+	{
+		for(int i = 0; i < 30; i++)
+		{
+			in[i * 2] = (int16_t)(8000 * sin((piece * 30 + i + 1) * 2 * 3.14159265 * 100 / 3000));
+			in[i * 2 + 1] = (int16_t)-in[i * 2];
+		}
+		size_t n = haptics_make((const uint8_t *)in, 30, last, out);
+		for(size_t i = 0; i < n / 4; i++)
+		{
+			double t = 8000 * sin((piece * 480 + (double)i + 1) * 2 * 3.14159265 * 100 / 48000);
+			worst = fabs(out[i * 4 + 2] - t) > worst ? fabs(out[i * 4 + 2] - t) : worst;
+			worst = fabs(out[i * 4 + 3] + t) > worst ? fabs(out[i * 4 + 3] + t) : worst;
+			quiet = quiet && !out[i * 4] && !out[i * 4 + 1];
+		}
+	}
+	CHIAKI_LOGI(&g.log, "[dualsense] conversion off by %.0f of 8000 at most", worst);
+	ds5_check("conversion", worst < 100 && quiet);
+
+	for(int i = 0; i < 300 && !SDL_WasInit(SDL_INIT_GAMECONTROLLER); i++)
+		Sleep(10);
+	SDL_VirtualJoystickDesc desc;
+	SDL_zero(desc);
+	desc.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+	desc.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
+	desc.naxes = 6;
+	desc.nbuttons = 15;
+	desc.vendor_id = 0x054c;
+	desc.product_id = 0x0ce6;
+	desc.name = "DualSense test";
+	desc.SendEffect = fake_ds5_effect;
+	desc.Rumble = fake_ds5_rumble;
+	ds5_check("made-up DualSense", SDL_JoystickAttachVirtualEx(&desc) >= 0);
+	Sleep(1500);
+	ds5_check("nothing sent without a session", fake_ds5.sent == 0);
+
+	g.test_pad_live = 1;
+	Sleep(500);
+	ds5_check("triggers off at the start", fake_ds5.sent == 1 && ds5_got(off, off, 0));
+	ChiakiEvent e = { 0 };
+	e.type = CHIAKI_EVENT_TRIGGER_EFFECTS;
+	e.trigger_effects.type_left = left[0];
+	e.trigger_effects.type_right = right[0];
+	memcpy(e.trigger_effects.left, left + 1, 10);
+	memcpy(e.trigger_effects.right, right + 1, 10);
+	session_event_cb(&e, NULL);
+	Sleep(200);
+	ds5_check("trigger effects", fake_ds5.sent == 2 && ds5_got(left, right, 0));
+	session_event_cb(&e, NULL);
+	Sleep(200);
+	ds5_check("the same ones aren't sent again", fake_ds5.sent == 2);
+	ChiakiEvent strength = { 0 };
+	strength.type = CHIAKI_EVENT_TRIGGER_INTENSITY;
+	strength.intensity = Weak;
+	session_event_cb(&strength, NULL);
+	Sleep(200);
+	ds5_check("weak triggers", ds5_got(left, right, 0x90));
+	strength.intensity = Off;
+	session_event_cb(&strength, NULL);
+	Sleep(200);
+	ds5_check("triggers turned off on the PS5", ds5_got(off, off, 0xf0));
+	strength.intensity = Strong;
+	session_event_cb(&strength, NULL);
+
+	// A second of vibration, then a burst of half a second at once, as after a gap
+	bool device = haptics_dev != 0;
+	LONG before = fake_ds5.rumbles;
+	Uint32 most = 0;
+	for(int i = 0; i < 150; i++)
+	{
+		haptics_frame_cb((uint8_t *)in, sizeof(in), NULL);
+		AcquireSRWLockShared(&haptics_lock);
+		Uint32 queued = haptics_dev ? SDL_GetQueuedAudioSize(haptics_dev) : 0;
+		ReleaseSRWLockShared(&haptics_lock);
+		most = queued > most ? queued : most;
+		if(i < 100)
+			Sleep(10);
+	}
+	Sleep(200);
+	CHIAKI_LOGI(&g.log, "[dualsense] haptics device %s, %ld rumbles, at most %u ms waiting", device ? "yes" : "no", (long)(fake_ds5.rumbles - before), (unsigned)(most / HAPTICS_BYTES_PER_MS));
+	ds5_check("vibration", device ? fake_ds5.rumbles == before && most > 0 && most <= (HAPTICS_QUEUE_MAX_MS + 10) * HAPTICS_BYTES_PER_MS : fake_ds5.rumbles > before);
+	strength.type = CHIAKI_EVENT_HAPTIC_INTENSITY;
+	strength.intensity = Off;
+	session_event_cb(&strength, NULL);
+	Sleep(300);
+	before = fake_ds5.rumbles;
+	for(int i = 0; i < 20; i++, Sleep(10))
+		haptics_frame_cb((uint8_t *)in, sizeof(in), NULL);
+	ds5_check("vibration turned off on the PS5", fake_ds5.rumbles == before);
+
+	g.test_pad_live = 0;
+	Sleep(500);
+	ds5_check("triggers let go at the end", ds5_got(off, off, 0) && !haptics_dev);
+	CHIAKI_LOGI(&g.log, "[dualsense] done");
+	PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
+	return 0;
+}
 #endif
 
 // The log line says where a crash happened, a dump says how it got there. Windows kept one of its own
@@ -3279,7 +3422,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		g.update_note_at = GetTickCount();
 	}
 	// A second copy would fight the first one for the PS5 and the hotkeys, so show the first instead
-	if(argc < 3 && !(argc == 2 && wcscmp(argv[1], L"--audio-gap-test") == 0))
+	if(argc < 3 && !(argc == 2 && (wcscmp(argv[1], L"--audio-gap-test") == 0 || wcscmp(argv[1], L"--dualsense-test") == 0)))
 	{
 		bool from_update = g.relaunched || g.update_failed;
 		HANDLE single = CreateMutexW(NULL, FALSE, INSTANCE_MUTEX);
@@ -3404,6 +3547,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	{
 		g.test_hidden = true;
 		thread_main = audio_gap_test_main;
+	}
+	else if(argc == 2 && wcscmp(argv[1], L"--dualsense-test") == 0)
+	{
+		g.test_hidden = true;
+		thread_main = ds5_test_main;
 	}
 	else if(argc == 3 && wcscmp(argv[1], L"--ui-test") == 0)
 	{
