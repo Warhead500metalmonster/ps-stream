@@ -88,15 +88,19 @@ static const char fg_hlsl[] =
 "}\n"
 
 // Blocks agree with those around them: each takes the motion, its own or a neighbour's, that both fits the
-// pictures and is close to the others. Run several times, so a good motion travels into blocks that found none.
+// pictures and is close to the others. Those that show the same thing, being as bright, count
+// more, and every other pass looks further away: a motion then travels along a lamp post or a fence without
+// the wall behind it having a say. Run several times, so a good motion travels into blocks that found none.
 "[numthreads(4,4,1)] void agree(uint3 id : SV_DispatchThreadID) {\n"
 "  if(any(id.xy >= (uint2)grid)) return;\n"
 "  float2 c = id.xy * 4 + 2; float3 v[9]; int n = 0;\n"
-"  for(int y = -1; y <= 1; y++) for(int x = -1; x <= 1; x++) v[n++] = F[clamp(int2(id.xy) + int2(x, y), 0, int2(grid) - 1)].xyz;\n"
-"  float2 best = 0; float least = 1e9, e = 0;\n"
+"  for(int y = -1; y <= 1; y++) for(int x = -1; x <= 1; x++) v[n++] = F[clamp(int2(id.xy) + int2(x, y) * (coarse > 1 ? 3 : 1), 0, int2(grid) - 1)].xyz;\n"
+"  float2 best = 0; float least = 1e9, e = 0; float L[9];\n"
+"  [loop] for(int k = 0; k < 9; k++) { float2 q = clamp(int2(id.xy) + int2(k % 3 - 1, k / 3 - 1), 0, int2(grid) - 1) * 4 + 2; float2 m = v[k].xy / scale; L[k] = A.SampleLevel(lin, (q - m) / size, 0).x; }\n"
 "  [loop] for(int i = 0; i < 9; i++) {\n"
+"    float own = A.SampleLevel(lin, (c - v[i].xy / scale) / size, 0).x;\n"
 "    float sum = 0;\n"
-"    for(int j = 0; j < 9; j++) sum += min(length(v[i].xy - v[j].xy) / scale, 8);\n"
+"    for(int j = 0; j < 9; j++) sum += min(length(v[i].xy - v[j].xy) / scale, 8) * (0.15 + 0.85 * exp(-abs(own - L[j]) * 40));\n"
 "    float f = i == 4 ? v[4].z : fit(c, v[i].xy / scale), r = f + sum * PULL;\n"
 "    if(r < least) { least = r; best = v[i].xy; e = f; }\n"
 "  }\n"
@@ -525,6 +529,7 @@ static ID3D11Texture2D *framegen_make(FrameGen *f)
 		for(int pass = 0; pass < (f->light ? 1 : 5); pass++)
 		{
 			ID3D11ShaderResourceView *from[6] = { a->shape[l].in, b->shape[l].in, f->field[l][pass & 1].in };
+			k.coarse = pass == 1 || pass == 3 ? 2 : 0;
 			fg_run(f, FG_AGREE, &k, from, NULL, NULL, f->field[l][~pass & 1].out, gw, gh, 4);
 		}
 	}

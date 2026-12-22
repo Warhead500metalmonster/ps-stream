@@ -140,12 +140,14 @@ static bool fsr_open(Fsr *f, ID3D11Device *dev, ID3D11DeviceContext *ctx)
 	return ok;
 }
 
-// Draws the RGB picture `in` of src_w x src_h into `out`, enlarged to fill dest, black around it.
+// Draws the RGB picture `in` of src_w x src_h into `out`, enlarged to fill dest, black around it, and
+// sharpened by `sharp` from 0 to 1. One that is dest's size already is only sharpened.
 // The caller holds the device's lock.
-static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h, ID3D11RenderTargetView *out, RECT dest)
+static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h, ID3D11RenderTargetView *out, RECT dest, float sharp)
 {
 	int w = dest.right - dest.left, h = dest.bottom - dest.top;
-	if(w != f->w || h != f->h)
+	bool enlarge = src_w != w || src_h != h;
+	if(enlarge && (w != f->w || h != f->h))
 	{
 		FG_RELEASE(f->big_in);
 		FG_RELEASE(f->big_out);
@@ -163,18 +165,21 @@ static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h,
 		f->w = w;
 		f->h = h;
 	}
-	FsrParams p = { { (float)src_w, (float)src_h }, { (float)w, (float)h }, { (float)dest.left, (float)dest.top }, 0.5f, 0 }; // 0.4 to 0.7 came closest to a real 1080p picture
+	FsrParams p = { { (float)src_w, (float)src_h }, { (float)w, (float)h }, { (float)dest.left, (float)dest.top }, sharp, 0 };
 	ID3D11ShaderResourceView *none = NULL;
 	ID3D11UnorderedAccessView *no_out = NULL;
 	ID3D11RenderTargetView *no_target = NULL;
 	ID3D11DeviceContext_UpdateSubresource(f->ctx, (ID3D11Resource *)f->params, 0, NULL, &p, 0, 0);
-	ID3D11DeviceContext_CSSetShader(f->ctx, f->easu, NULL, 0);
-	ID3D11DeviceContext_CSSetConstantBuffers(f->ctx, 0, 1, &f->params);
-	ID3D11DeviceContext_CSSetUnorderedAccessViews(f->ctx, 0, 1, &f->big_out, NULL);
-	ID3D11DeviceContext_CSSetShaderResources(f->ctx, 0, 1, &in);
-	ID3D11DeviceContext_Dispatch(f->ctx, (UINT)(w + 7) / 8, (UINT)(h + 7) / 8, 1);
-	ID3D11DeviceContext_CSSetShaderResources(f->ctx, 0, 1, &none);
-	ID3D11DeviceContext_CSSetUnorderedAccessViews(f->ctx, 0, 1, &no_out, NULL);
+	if(enlarge)
+	{
+		ID3D11DeviceContext_CSSetShader(f->ctx, f->easu, NULL, 0);
+		ID3D11DeviceContext_CSSetConstantBuffers(f->ctx, 0, 1, &f->params);
+		ID3D11DeviceContext_CSSetUnorderedAccessViews(f->ctx, 0, 1, &f->big_out, NULL);
+		ID3D11DeviceContext_CSSetShaderResources(f->ctx, 0, 1, &in);
+		ID3D11DeviceContext_Dispatch(f->ctx, (UINT)(w + 7) / 8, (UINT)(h + 7) / 8, 1);
+		ID3D11DeviceContext_CSSetShaderResources(f->ctx, 0, 1, &none);
+		ID3D11DeviceContext_CSSetUnorderedAccessViews(f->ctx, 0, 1, &no_out, NULL);
+	}
 
 	static const float black[4] = { 0, 0, 0, 1 };
 	D3D11_VIEWPORT view = { (float)dest.left, (float)dest.top, (float)w, (float)h, 0, 1 };
@@ -186,7 +191,7 @@ static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h,
 	ID3D11DeviceContext_VSSetShader(f->ctx, f->cover, NULL, 0);
 	ID3D11DeviceContext_PSSetShader(f->ctx, f->rcas, NULL, 0);
 	ID3D11DeviceContext_PSSetConstantBuffers(f->ctx, 0, 1, &f->params);
-	ID3D11DeviceContext_PSSetShaderResources(f->ctx, 0, 1, &f->big_in);
+	ID3D11DeviceContext_PSSetShaderResources(f->ctx, 0, 1, enlarge ? &f->big_in : &in);
 	ID3D11DeviceContext_Draw(f->ctx, 3, 0);
 	ID3D11DeviceContext_PSSetShaderResources(f->ctx, 0, 1, &none);
 	ID3D11DeviceContext_OMSetRenderTargets(f->ctx, 1, &no_target, NULL);

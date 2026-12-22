@@ -78,11 +78,13 @@
 #define ICON_STEP_ACCOUNT L"\uE77B"
 #define ICON_STEP_CODE L"\uE8D7"
 
+#define GRAPH_SECONDS 120
+
 enum { UI_NONE, UI_NAV0, UI_NAV1, UI_NAV2, UI_AUDIO, UI_VIDEO, UI_MUTE, UI_LOWER, UI_HK_MUTE, UI_DETAILS, UI_ADVANCED, UI_SIMPLE, UI_APPLY, UI_FIND, UI_LOGIN, UI_ACCOUNT_CLEAR, UI_PAIR, UI_REPAIR,
-	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_CONTROLLER, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2,
+	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_CONTROLLER, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_SHARPEN, UI_AUTO_QUALITY, UI_IDS,
 	UI_PRESET0 = 60, UI_RES0 = 68, UI_FPS0 = 74, UI_CODEC0 = 78, UI_LANG0 = 82, UI_MAX = 96 };
 // Two widgets with one number pull the same animation both ways, and both stop halfway
-_Static_assert(UI_UPSCALE2 < UI_PRESET0, "the widget numbers run into the presets");
+_Static_assert(UI_IDS <= UI_PRESET0, "the widget numbers run into the presets");
 
 static struct {
 	GpGraphics *gx;
@@ -96,6 +98,9 @@ static struct {
 	bool anim_set[UI_MAX * 2], animating;
 	double anim_last;
 	int timer_ticks;
+	short graph_fps[GRAPH_SECONDS], graph_lost[GRAPH_SECONDS]; // the last two minutes, oldest first
+	int graph_n, graph_lost_seen;
+	bool graph_odd, sharpen_unsaved;
 	bool details, advanced, was_live, weak, volume_unsaved;
 	int weak_lost, weak_drops, weak_streak;
 	unsigned loop_gaps_seen, loop_gaps3_seen; // frame gap counts at the last warning window
@@ -681,7 +686,7 @@ static void bitrate_text(wchar_t *out, size_t n, int kbps)
 // ---------- pages ----------
 
 static void card(int id, float x, float y, float w, float h, ARGB c1, ARGB c2, const wchar_t *icon,
-		const wchar_t *title, const wchar_t *subtitle, bool on)
+		const wchar_t *title, bool on)
 {
 	float dx = F(x), dy = F(y), dw = F(w), dh = F(h);
 	float lit = anim(id + UI_MAX, on ? 1.0f : 0);
@@ -699,7 +704,7 @@ static void card(int id, float x, float y, float w, float h, ARGB c1, ARGB c2, c
 		GdipSetClipPath(ui.gx, p, CombineModeReplace);
 		wave(ui.gx, dx, dy, dw, dh, 0.38f, 0.12f, 0.70f, 0.30f, WHITE(18));
 		wave(ui.gx, dx, dy, dw, dh, 0.60f, 0.84f, 0.32f, 0.52f, WHITE(20));
-		text(icon, ui.icon_huge, x + w - 200, y + 26, 190, 190, WHITE(30), 1, 1);
+		text(icon, ui.icon_huge, x + w - 210, y + h / 2 - 70, 190, 190, WHITE(22), 1, 1);
 		if(lit == 0)
 		{
 			GpSolidFill *dim;
@@ -719,20 +724,15 @@ static void card(int id, float x, float y, float w, float h, ARGB c1, ARGB c2, c
 		stroke_round(x - 3, y - 3, w + 6, h + 6, 29, 4, WHITE((int)(34 * lit)));
 	stroke_round(x + 1, y + 1, w - 2, h - 2, 25, 1 + 1.5f * lit, mix(WHITE(26), WHITE(240), lit));
 
-	dot(x + 26, y + 22, 56, on ? WHITE(38) : WHITE(18));
-	text(icon, ui.icon_big, x + 26, y + 22, 56, 56, C_TEXT, 1, 1);
-	text(title, ui.big, x + 96, y + 28, w - 120, 42, C_TEXT, 0, 1);
-	text(subtitle, ui.body, x + 26, y + 92, w - 52, 48, on ? WHITE(235) : WHITE(195), 0, 0);
-
+	dot(x + 22, y + 20, 54, on ? WHITE(42) : WHITE(20));
+	text(icon, ui.icon_big, x + 22, y + 20, 54, 54, C_TEXT, 1, 1);
+	text(title, ui.big, x + 90, y + 14, w - 230, 38, C_TEXT, 0, 1);
 	bool connecting = on && !g.connected;
 	bool blink = connecting && (GetTickCount() / 500) % 2;
-	float py = y + h - 76;
-	// On a dark pill, since green and amber are hard to read directly on the coloured card
-	fill_round(x + 20, py + 6, 152, 40, 20, COLOR(95, 0, 0, 0));
-	dot(x + 34, py + 20, 12, !on ? WHITE(110) : connecting ? (blink ? COLOR(110, 251, 191, 36) : C_AMBER) : C_GREEN);
-	text(!on ? L"Kapalı" : connecting ? L"Bağlanıyor" : L"Açık", ui.title, x + 54, py, 116, 52, !on ? WHITE(210) : connecting ? C_AMBER : C_GREEN, 0, 1);
+	dot(x + 92, y + 60, 10, !on ? WHITE(110) : connecting ? (blink ? COLOR(110, 251, 191, 36) : C_AMBER) : C_GREEN);
+	text(!on ? L"Kapalı" : connecting ? L"Bağlanıyor" : L"Açık", ui.semi, x + 110, y + 52, 130, 26, !on ? WHITE(210) : connecting ? C_AMBER : C_GREEN, 0, 1);
 	// The button to start stands out; the one to stop doesn't need to
-	if(pill_button(id, on ? L"Kapat" : L"Aç", x + w - 146, py, 124, 52, !on, true))
+	if(pill_button(id, on ? L"Kapat" : L"Aç", x + w - 134, y + 24, 112, 46, !on, true))
 		toggle(id);
 }
 
@@ -742,12 +742,78 @@ static void card_info(float x, float y, float w, const wchar_t *label, ARGB fill
 	text(label, ui.small, x + 14, y, w - 28, 30, WHITE(235), 0, 1);
 }
 
-static void stat_tile(float x, float y, float w, float h, const wchar_t *label, const wchar_t *value, ARGB color)
+static void metric(float x, float y, float w, const wchar_t *label, const wchar_t *value, ARGB color)
 {
-	fill_round(x, y, w, h, 14, C_GLASS);
-	stroke_round(x, y, w, h, 14, 1, WHITE(18));
-	text(label, ui.small, x + 14, y + 8, w - 20, 20, C_MUTED, 0, 1);
-	text(value, ui.semi, x + 14, y + 28, w - 20, 24, color, 0, 1);
+	text(label, ui.small, x, y, w, 18, C_MUTED, 0, 1);
+	text(value, ui.semi, x, y + 18, w, 24, color, 0, 1);
+}
+
+// A box for one thing the PC does to the picture. Lit when it's on.
+static void feature(int id, float x, float y, float w, float h, const wchar_t *icon, const wchar_t *title, const wchar_t *sub, bool on)
+{
+	float lit = anim(id + UI_MAX, on ? 1.0f : 0);
+	fill_round(x, y, w, h, 18, mix(C_GLASS, COLOR(70, 0, 112, 209), lit));
+	stroke_round(x + 0.5f, y + 0.5f, w - 1, h - 1, 18, 1, mix(WHITE(20), COLOR(190, 70, 160, 255), lit));
+	text(icon, ui.icon, x + 14, y + 10, 30, 30, mix(WHITE(170), COLOR(255, 120, 190, 255), lit), 1, 1);
+	text(title, ui.semi, x + 18, y + h - 54, w - 30, 24, C_TEXT, 0, 1);
+	if(sub)
+		text(sub, ui.small, x + 18, y + h - 31, w - 30, 20, C_MUTED, 0, 1);
+}
+
+// Frames a second over the last two minutes as a line, and lost frames as bars from the bottom
+static void graph_draw(float x, float y, float w, float h)
+{
+	fill_round(x, y, w, h, 10, COLOR(70, 0, 0, 0));
+	if(ui.graph_n < 2)
+	{
+		text(L"Görüntü açılınca bağlantının son 2 dakikası burada görünür", ui.small, x, y, w, h, C_MUTED, 1, 1);
+		return;
+	}
+	int top = 30;
+	for(int i = 0; i < ui.graph_n; i++)
+		top = ui.graph_fps[i] > top ? ui.graph_fps[i] : top;
+	float step = w / (GRAPH_SECONDS - 1), x0 = x + w - step * (ui.graph_n - 1), room = h - 8;
+	for(int i = 0; i < ui.graph_n; i++)
+		if(ui.graph_lost[i] > 0)
+		{
+			float bar = room * (ui.graph_lost[i] > 30 ? 1 : 0.12f + 0.88f * ui.graph_lost[i] / 30);
+			float bx = x0 + step * i - 2 < x ? x : x0 + step * i - 2;
+			fill_round(bx, y + h - bar, 4, bar, 1.5f, COLOR(150, 251, 146, 60));
+		}
+	GpPointF line[GRAPH_SECONDS + 2];
+	for(int i = 0; i < ui.graph_n; i++)
+		line[i] = (GpPointF){ F(x0 + step * i), F(y + h - 2 - room * ui.graph_fps[i] / top) };
+	line[ui.graph_n] = (GpPointF){ F(x + w), F(y + h) };
+	line[ui.graph_n + 1] = (GpPointF){ F(x0), F(y + h) };
+	GpSolidFill *area;
+	GdipCreateSolidFill(COLOR(46, 80, 170, 255), &area);
+	GdipFillPolygon(ui.gx, (GpBrush *)area, line, ui.graph_n + 2, FillModeAlternate);
+	GdipDeleteBrush((GpBrush *)area);
+	GpPen *pen;
+	GdipCreatePen1(COLOR(255, 110, 185, 255), F(1.8f), UnitPixel, &pen);
+	GdipSetPenLineJoin(pen, LineJoinRound);
+	GdipDrawLines(ui.gx, pen, line, ui.graph_n);
+	GdipDeletePen(pen);
+}
+
+// Once a second while video is on
+static void graph_sample(void)
+{
+	bool live = g.want_video && g.connected;
+	if(!live || g.video_lost_total < ui.graph_lost_seen)
+		ui.graph_lost_seen = g.video_lost_total;
+	if(!live)
+		return;
+	if(ui.graph_n == GRAPH_SECONDS)
+	{
+		memmove(ui.graph_fps, ui.graph_fps + 1, sizeof(ui.graph_fps) - sizeof(ui.graph_fps[0]));
+		memmove(ui.graph_lost, ui.graph_lost + 1, sizeof(ui.graph_lost) - sizeof(ui.graph_lost[0]));
+		ui.graph_n--;
+	}
+	int lost = g.video_lost_total - ui.graph_lost_seen;
+	ui.graph_lost_seen = g.video_lost_total;
+	ui.graph_fps[ui.graph_n] = (short)((g.video_fps10 + g.video_made_fps10 + 5) / 10);
+	ui.graph_lost[ui.graph_n++] = (short)(lost > 999 ? 999 : lost);
 }
 
 static void page_play(void)
@@ -760,13 +826,13 @@ static void page_play(void)
 		settings_commit(&s);
 	}
 
-	// Without the details row, the cards take its room
-	float extra = anim(UI_NONE + UI_MAX, ui.details ? 0 : 70);
-	float cw = (UI_W - 48 - 16) / 2.0f, cy = 78, ch = 330 + extra;
+	// Without the live numbers, everything else takes their room
+	float open = anim(UI_NONE + UI_MAX, ui.details ? 0 : 1);
+	float cw = (UI_W - 48 - 16) / 2.0f, cy = 78, ch = 178 + 56 * open;
 	ui.card_rects[0] = (RectF){ 24, cy, cw, ch };
 	ui.card_rects[1] = (RectF){ 24 + cw + 16, cy, cw, ch };
-	card(UI_AUDIO, 24, cy, cw, ch, COLOR(255, 76, 70, 196), COLOR(255, 16, 18, 70), ICON_AUDIO,
-			L"Ses", L"Oyunun sesini bilgisayardan duy.", g.want_audio != 0);
+	float row1 = cy + 90 + 16 * open, row2 = cy + 137 + 38 * open;
+	card(UI_AUDIO, 24, cy, cw, ch, COLOR(255, 86, 72, 206), COLOR(255, 20, 18, 74), ICON_AUDIO, L"Ses", g.want_audio != 0);
 
 	wchar_t info[128], device_w[64];
 	wcscpy(device_w, tr(L"Windows varsayılanı"));
@@ -774,15 +840,15 @@ static void page_play(void)
 		MultiByteToWideChar(CP_UTF8, 0, s.device, -1, device_w, 63);
 	device_w[63] = 0;
 	swprintf(info, 128, tr(L"Çıkış: %ls"), device_w);
-	Hit output = hit(UI_DEVICE, 46, cy + 146, cw - 44, 30);
-	card_info(46, cy + 146, cw - 44, info, COLOR((int)(95 + 45 * anim(UI_DEVICE, output.hot ? 1.0f : 0)), 0, 0, 0));
+	Hit output = hit(UI_DEVICE, 46, row1, cw - 44, 32);
+	card_info(46, row1, cw - 44, info, COLOR((int)(95 + 45 * anim(UI_DEVICE, output.hot ? 1.0f : 0)), 0, 0, 0));
 	if(output.click)
 		ui.open_device_menu = true;
-	if(mouse_in(46, cy + 146, cw - 44, 30))
+	if(mouse_in(46, row1, cw - 44, 32))
 		ui.tip = L"Oyun sesinin çıkacağı aygıtı seç";
 
 	// Volume right on the card, since it's the control people reach for most
-	float vy = cy + ch - 124;
+	float vy = row2;
 	Hit mute = hit(UI_MUTE, 40, vy - 2, 32, 32);
 	dot(40, vy - 2, 32, COLOR((int)(60 * anim(UI_MUTE, mute.hot ? 1.0f : 0)), 255, 255, 255));
 	text(g.muted ? ICON_MUTED : ICON_VOLUME, ui.icon, 42, vy, 28, 28, g.muted ? C_AMBER : WHITE(220), 1, 1);
@@ -802,39 +868,71 @@ static void page_play(void)
 		ui.tip = L"Oyun sesinin seviyesi. %100 üstü sesi yükseltir.";
 
 	float vx = 24 + cw + 16;
-	card(UI_VIDEO, vx, cy, cw, ch, COLOR(255, 0, 120, 222), COLOR(255, 0, 30, 92), ICON_VIDEO,
-			L"Görüntü", L"Oyunu bilgisayarda gör.\nDiscord'da \"PS Stream - Görüntü\" penceresini seç.", g.want_video != 0);
-	if(mouse_in(vx, cy, cw, ch - 80))
+	card(UI_VIDEO, vx, cy, cw, ch, COLOR(255, 0, 126, 226), COLOR(255, 0, 32, 96), ICON_VIDEO, L"Görüntü", g.want_video != 0);
+	if(mouse_in(vx, cy, cw, ch))
 		ui.tip = L"Görüntü penceresinde F11 tam ekran yapar.";
 	wchar_t rate[32];
 	bitrate_text(rate, 32, s.kbps);
 	swprintf(info, 128, L"%dp  ·  %d FPS  ·  %ls  ·  %ls", resolutions[s.res].height, s.fps, rate, s.h265 ? L"H.265" : L"H.264");
-	card_info(vx + 22, cy + 146, cw - 44, info, COLOR(95, 0, 0, 0));
-	// Both only change how this PC draws the picture, so they work at once and never reconnect
+	card_info(vx + 22, row1, cw - 44, info, COLOR(95, 0, 0, 0));
+	text(L"Discord'da \"PS Stream - Görüntü\" penceresini seç", ui.small, vx + 36, row2, cw - 60, 28, WHITE(185), 0, 1);
+
+	// None of these reconnect, as they only change what this PC does with the picture
 	bool rtx = g.gpu_vendor == VENDOR_NVIDIA, look_changed = false;
-	text(L"2x kare", ui.semi, vx + 22, vy, 90, 28, C_TEXT, 0, 1);
-	if(switch_toggle(UI_FRAMEGEN, vx + 112, vy + 1, s.framegen != 0))
+	float fy = cy + ch + 12, fh = 96 + 40 * open, fw = (UI_W - 48 - 36) / 4.0f, fx = 24;
+	wchar_t sub[64];
+	swprintf(sub, 64, L"%d → %d FPS", s.fps, s.fps * 2);
+	feature(UI_FRAMEGEN, fx, fy, fw, fh, L"\uEC4A", L"2x kare", s.framegen ? sub : L"Hareket daha akıcı olur", s.framegen != 0);
+	if(mouse_in(fx, fy, fw, fh))
+		ui.tip = L"Ekran kartı her iki kare arasına bir kare üretir: 30 FPS 60 gibi akar. Görüntüyü yaklaşık 17 ms geciktirir.";
+	if(switch_toggle(UI_FRAMEGEN, fx + fw - 62, fy + 13, s.framegen != 0))
 	{
 		s.framegen = !s.framegen;
 		look_changed = true;
 	}
-	if(mouse_in(vx + 22, vy, 140, 28))
-		ui.tip = L"Ekran kartı her iki kare arasına bir kare üretir: 30 FPS 60 gibi akar. Görüntüyü yaklaşık 17 ms geciktirir.";
-	text(rtx ? L"AI büyütme" : L"FSR büyütme", ui.semi, vx + 200, vy, 130, 28, C_TEXT, 0, 1);
-	if(switch_toggle(UI_UPSCALE, vx + cw - 68, vy + 1, s.upscale != UPSCALE_PLAIN))
+	fx += fw + 12;
+	feature(UI_UPSCALE, fx, fy, fw, fh, L"\uE740", rtx && s.upscale != UPSCALE_FSR ? L"AI büyütme" : L"FSR büyütme",
+			s.upscale == UPSCALE_PLAIN ? L"Büyüyünce net kalır" : s.upscale == UPSCALE_RTX ? L"NVIDIA RTX yapay zekâsı" : L"AMD FSR", s.upscale != UPSCALE_PLAIN);
+	if(mouse_in(fx, fy, fw, fh))
+		ui.tip = rtx ? L"NVIDIA RTX yapay zekâsı görüntüyü pencereye büyütürken netleştirir. FSR için: Gelişmiş ayarlar."
+			: L"AMD FSR görüntüyü pencereye büyütürken kenarları netleştirir.";
+	if(switch_toggle(UI_UPSCALE, fx + fw - 62, fy + 13, s.upscale != UPSCALE_PLAIN))
 	{
 		s.upscale = s.upscale != UPSCALE_PLAIN ? UPSCALE_PLAIN : rtx ? UPSCALE_RTX : UPSCALE_FSR;
 		look_changed = true;
 	}
-	if(mouse_in(vx + 200, vy, cw - 222, 28))
-		ui.tip = rtx ? L"NVIDIA RTX yapay zekâsı görüntüyü pencereye büyütürken netleştirir. FSR için: Gelişmiş ayarlar."
-			: L"AMD FSR görüntüyü pencereye büyütürken kenarları netleştirir.";
-	if(look_changed)
+	fx += fw + 12;
+	feature(UI_SHARPEN, fx, fy, fw, fh, L"\uE7B3", L"Keskinlik", NULL, s.sharpen > 0);
+	swprintf(sub, 64, tr(L"%%%d"), s.sharpen);
+	text(sub, ui.semi, fx + fw - 74, fy + 10, 58, 30, s.sharpen ? C_TEXT : C_MUTED, 2, 1);
+	if(mouse_in(fx, fy, fw, fh))
+		ui.tip = L"Görüntünün kenarlarını belirginleştirir. %20 doğala en yakını, çoğu fazla sert durur.";
+	int sharpen = s.sharpen;
+	if(slider(UI_SHARPEN, fx + 22, fy + fh - 32, fw - 44, &sharpen, 0, 100))
 	{
-		ui.draft.framegen = s.framegen;
-		ui.draft.upscale = s.upscale;
-		settings_commit(&s);
+		// Seen at once while dragging, and written to disk when let go
+		EnterCriticalSection(&g.lock);
+		g.settings.sharpen = sharpen;
+		LeaveCriticalSection(&g.lock);
+		ui.draft.sharpen = s.sharpen = sharpen;
+		ui.sharpen_unsaved = true;
 	}
+	if(ui.sharpen_unsaved && ui.active != UI_SHARPEN)
+	{
+		ui.sharpen_unsaved = false;
+		config_set_int("sharpen", s.sharpen);
+	}
+	fx += fw + 12;
+	feature(UI_AUTO_QUALITY, fx, fy, fw, fh, L"\uE9D9", L"Otomatik kalite", s.auto_quality ? L"Wi-Fi'a göre ayarlanır" : L"Kaliteyi sen seçersin", s.auto_quality != 0);
+	if(mouse_in(fx, fy, fw, fh))
+		ui.tip = L"Son bağlantı kötüyse sıradaki bir kademe düşük, sorunsuzsa bir kademe yüksek başlar. Oyun ortasında değişmez.";
+	if(switch_toggle(UI_AUTO_QUALITY, fx + fw - 62, fy + 13, s.auto_quality != 0))
+	{
+		s.auto_quality = !s.auto_quality;
+		look_changed = true;
+	}
+	if(look_changed)
+		settings_commit(&s);
 
 	// Built from the presets, which depend on whether this PC decodes H.265
 	wchar_t subs[PRESET_COUNT][40];
@@ -849,7 +947,7 @@ static void page_play(void)
 	}
 	bool audio_only = g.want_audio && !g.want_video;
 	int current = audio_only ? -1 : preset_match(&s);
-	float gap = 8, w = (UI_W - 48 - gap * 6) / 7, y = 420 + extra, h = 74;
+	float gap = 8, w = (UI_W - 48 - gap * 6) / 7, y = fy + fh + 12, h = 74 + 26 * open, in = 13 * open;
 	for(int i = -1; i <= PRESET_COUNT; i++) // -1 is audio only, which sits below every video quality
 	{
 		float x = 24 + (i + 1) * (w + gap);
@@ -864,12 +962,12 @@ static void page_play(void)
 		for(int bar = 0; bar < 5 && is_preset; bar++)
 		{
 			float bh = 3 + bar * 2.5f;
-			fill_round(bars_x + bar * 8, y + 19 - bh, 5, bh, 1.5f, bar <= i ? (selected ? WHITE(255) : WHITE(190)) : WHITE(selected ? 70 : 34));
+			fill_round(bars_x + bar * 8, y + in + 19 - bh, 5, bh, 1.5f, bar <= i ? (selected ? WHITE(255) : WHITE(190)) : WHITE(selected ? 70 : 34));
 		}
 		if(!is_preset)
-			text(i < 0 ? ICON_VOLUME : ICON_GEAR, ui.icon, x, y + 2, w, 20, selected ? C_TEXT : C_MUTED, 1, 1);
-		text(is_preset ? preset_names[i] : i < 0 ? L"Sadece ses" : L"Özel", ui.semi, x, y + 22, w, 24, C_TEXT, 1, 1);
-		text(is_preset ? subs[i] : i < 0 ? L"Görüntü yok" : L"Ayarlardan seç", ui.small, x, y + 46, w, 20, selected ? WHITE(225) : C_MUTED, 1, 1);
+			text(i < 0 ? ICON_VOLUME : ICON_GEAR, ui.icon, x, y + in + 2, w, 20, selected ? C_TEXT : C_MUTED, 1, 1);
+		text(is_preset ? preset_names[i] : i < 0 ? L"Sadece ses" : L"Özel", ui.semi, x, y + in + 22, w, 24, C_TEXT, 1, 1);
+		text(is_preset ? subs[i] : i < 0 ? L"Görüntü yok" : L"Ayarlardan seç", ui.small, x, y + in + 46, w, 20, selected ? WHITE(225) : C_MUTED, 1, 1);
 		if(mouse_in(x, y, w, h))
 			ui.tip = i < 0 ? L"Görüntüyü kapatır, sadece oyunun sesi gelir." : is_preset ? L"Görüntü kalitesi. Sadece ses açıkken basarsan görüntü de açılır." : L"Görüntü kalitesini kendin seç.";
 		if(b.click)
@@ -885,7 +983,7 @@ static void page_play(void)
 				preset_select(i);
 		}
 	}
-	if(extra > 1)
+	if(open > 0.02f)
 		return;
 
 	// Live connection numbers, for anyone who wants to see what the Wi-Fi is doing
@@ -914,18 +1012,19 @@ static void page_play(void)
 	}
 	// Weak or 2.4 GHz is the usual story behind dropouts, so it shows in amber
 	ARGB wifi_color = !live || signal == WIFI_UNKNOWN ? WHITE(120) : signal >= 0 && (signal < WEAK_SIGNAL || (channel >= 1 && channel <= 14)) ? C_AMBER : signal >= 0 ? C_GREEN : C_TEXT;
-	float ty = 504, th = 60, tw[] = { 140, 100, 160, 230 };
-	float tx = 24;
 	ARGB idle = WHITE(120);
-	stat_tile(tx, ty, tw[0], th, L"BAĞLANTI SÜRESİ", uptime, live ? C_TEXT : idle);
-	tx += tw[0] + 10;
-	stat_tile(tx, ty, tw[1], th, L"PING", ping, ping_ms < 0 ? idle : ping_ms < 30 ? C_GREEN : ping_ms < 80 ? C_TEXT : C_AMBER);
-	tx += tw[1] + 10;
-	stat_tile(tx, ty, tw[2], th, L"WI-FI", wifi, wifi_color);
-	tx += tw[2] + 10;
-	stat_tile(tx, ty, tw[3], th, L"SES", audio, live && g.want_audio ? (g.audio_dropouts ? C_AMBER : C_TEXT) : idle);
-	tx += tw[3] + 10;
-	stat_tile(tx, ty, UI_W - 24 - tx, th, L"GÖRÜNTÜ", video, live && g.want_video && g.video_fps10 ? (g.video_lost_total ? C_AMBER : C_TEXT) : idle);
+	float px = 24, py = 462, pw = UI_W - 48, ph = 122;
+	fill_round(px, py, pw, ph, 18, C_GLASS);
+	stroke_round(px + 0.5f, py + 0.5f, pw - 1, ph - 1, 18, 1, WHITE(20));
+	float mx = px + 20, my = py + 9;
+	metric(mx, my, 120, L"BAĞLANTI SÜRESİ", uptime, live ? C_TEXT : idle);
+	metric(mx + 142, my, 90, L"PING", ping, ping_ms < 0 ? idle : ping_ms < 30 ? C_GREEN : ping_ms < 80 ? C_TEXT : C_AMBER);
+	metric(mx + 242, my, 130, L"WI-FI", wifi, wifi_color);
+	metric(mx + 392, my, 230, L"SES", audio, live && g.want_audio ? (g.audio_dropouts ? C_AMBER : C_TEXT) : idle);
+	metric(mx + 638, my, 200, L"GÖRÜNTÜ", video, live && g.want_video && g.video_fps10 ? (g.video_lost_total ? C_AMBER : C_TEXT) : idle);
+	graph_draw(px + 14, py + 58, pw - 28, ph - 70);
+	if(mouse_in(px, py, pw, ph))
+		ui.tip = L"Mavi çizgi saniyedeki kare, turuncu çubuklar kaybolan kareler. Son 2 dakika.";
 }
 
 static void chips_row(int id0, const wchar_t *const *labels, int count, int *value, float x, float y, float w)
@@ -1925,6 +2024,10 @@ static void connection_watch(void)
 	char caught_up[48] = "";
 	if(drained)
 		snprintf(caught_up, sizeof(caught_up), ", sound caught up by %ld ms", (long)drained * 10);
+	LONG evened = InterlockedExchange(&g.audio_evened, 0);
+	char level[56] = "";
+	if(evened)
+		snprintf(level, sizeof(level), ", sound sped up or slowed by %ld ms", (long)evened);
 	char pad[32] = "";
 	if(presses)
 		snprintf(pad, sizeof(pad), ", %ld gamepad presses", (long)presses);
@@ -1942,8 +2045,8 @@ static void connection_watch(void)
 	// The longest wait between sounds tells Wi-Fi bursts apart from a PC that was too busy, and the
 	// signal tells a fading link apart from a crowded one
 	if(lost || drops || ui.loss_peak > 0 || presses)
-		CHIAKI_LOGI(&g.log, "Connection in the last %d s: %d lost frames, %d audio dropouts, packet loss peak %.0f%%, longest sound gap %ld ms%s%s%s%s%s%s",
-				WEAK_WINDOW_MS / 1000, lost, drops, ui.loss_peak * 100, (long)gap, caught_up, pad, wifi, modem, traffic, IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd) ? "" : ", window hidden");
+		CHIAKI_LOGI(&g.log, "Connection in the last %d s: %d lost frames, %d audio dropouts, packet loss peak %.0f%%, longest sound gap %ld ms%s%s%s%s%s%s%s",
+				WEAK_WINDOW_MS / 1000, lost, drops, ui.loss_peak * 100, (long)gap, caught_up, level, pad, wifi, modem, traffic, IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd) ? "" : ", window hidden");
 	// A new session starts its counts at 0
 	unsigned gaps_all = g.session.stream_connection.frame_gaps, gaps3_all = g.session.stream_connection.frame_gaps3;
 	if(gaps_all < ui.loop_gaps_seen || gaps3_all < ui.loop_gaps3_seen)
@@ -2146,7 +2249,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				return 0;
 			}
 			if(wp == 1)
+			{
 				connection_watch();
+				if((ui.graph_odd = !ui.graph_odd))
+					graph_sample();
+				// Automatic quality picked another preset when the connection ended
+				if(InterlockedExchange(&g.settings_moved, 0))
+				{
+					ui.draft = settings_get();
+					ui_frame();
+				}
+			}
 			if(wp == 2)
 			{
 				ui_frame();
@@ -2708,6 +2821,23 @@ static DWORD WINAPI ui_test_main(void *arg)
 	Sleep(800);
 	test_log_status("audio off");
 
+	// Automatic quality: a step down after a bad connection, up after a good one, and otherwise as it is
+	Settings q = settings_get();
+	struct { int from; double minutes, lost, fps; int to; } went[] = {
+		{ 2, 5, 90, 26, 1 }, { 2, 5, 10, 20, 1 }, { 1, 5, 90, 20, -1 }, { 1, 5, 2, 29.8, 2 }, { 3, 9, 1, 30, -1 }, { 2, 0.5, 90, 10, -1 }, { 2, 2, 1, 30, -1 }, { 2, 5, 20, 29, -1 }, { 4, 5, 90, 40, 3 },
+	};
+	for(int i = 0; i < (int)(sizeof(went) / sizeof(went[0])); i++)
+	{
+		q.fps = preset_at(went[i].from)->fps;
+		q.kbps = preset_at(went[i].from)->kbps;
+		int to = quality_next(&q, went[i].minutes, went[i].lost, went[i].fps);
+		CHIAKI_LOGI(&g.log, "Test quality case %d: %d, %s", i, to, to == went[i].to ? "right" : "WRONG");
+	}
+	for(ui.graph_n = 0; ui.graph_n < 100; ui.graph_n++)
+	{
+		ui.graph_fps[ui.graph_n] = (short)(57 + ui.graph_n * 7 % 4 - (ui.graph_n > 60 && ui.graph_n < 68 ? 30 : 0));
+		ui.graph_lost[ui.graph_n] = (short)(ui.graph_n > 60 && ui.graph_n < 68 ? ui.graph_n * 5 % 22 : ui.graph_n == 22 ? 3 : 0);
+	}
 	test_click(UI_DETAILS);
 	Sleep(500);
 	test_shot(dir, L"play_details");
@@ -2914,6 +3044,17 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 	int queued_n = 0, silent_ms = 0, longest_silence = 0, silence = 0;
 	DWORD start = GetTickCount(), next = start;
 	int piece = 0, held = 0, wave = 0;
+	// How rough the sound comes out: the largest step between two samples of the plain tone put through both ways
+	int16_t made[480 * 4];
+	for(int i = 0; i < 480; i++)
+		tone[i * 2] = tone[i * 2 + 1] = (int16_t)(8000 * sin(i * 2 * 3.14159265 * 440 / 48000));
+	for(int shorter = 0; shorter < 2; shorter++)
+	{
+		int n = (int)audio_stretch(tone, 480, 2, shorter, made), step = 0;
+		for(int i = 1; i < n; i++)
+			step = abs(made[i * 2] - made[i * 2 - 2]) > step ? abs(made[i * 2] - made[i * 2 - 2]) : step;
+		CHIAKI_LOGI(&g.log, "Audio stretch %s: 480 samples to %d, largest step %d (461 in the tone)", shorter ? "shorter" : "longer", n, step);
+	}
 	bool start_pattern = strcmp(pattern, "START") == 0, loss = strcmp(pattern, "LOSS") == 0, spike = strcmp(pattern, "SPIKE") == 0;
 	bool bad_pattern = strcmp(pattern, "BAD") == 0;
 	int seconds = start_pattern ? 20 : 45;
@@ -2963,8 +3104,8 @@ static DWORD WINAPI audio_gap_test_main(void *arg)
 		ReleaseSRWLockShared(&audio_lock);
 		drained += InterlockedExchange(&g.audio_drained, 0);
 	}
-	CHIAKI_LOGI(&g.log, "Audio test %s%s: %ld dropouts, silent %d ms in all (longest %d ms), %ld pieces of sound skipped, buffer %d ms, sound behind by %.0f ms on average",
-		pattern, g.audio_only ? " audio only" : "", (long)g.audio_dropouts, silent_ms, longest_silence, drained, g.audio_target_ms, queued_n ? queued_sum / queued_n : 0.0);
+	CHIAKI_LOGI(&g.log, "Audio test %s%s: %ld dropouts, silent %d ms in all (longest %d ms), %ld pieces of sound skipped, %ld ms evened out, buffer %d ms, sound behind by %.0f ms on average",
+		pattern, g.audio_only ? " audio only" : "", (long)g.audio_dropouts, silent_ms, longest_silence, drained, (long)g.audio_evened, g.audio_target_ms, queued_n ? queued_sum / queued_n : 0.0);
 	PostMessageW(g.hwnd, WM_CLOSE, 0, 0);
 	return 0;
 }
@@ -3133,7 +3274,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 		g.update_note_at = GetTickCount();
 	}
 	// A second copy would fight the first one for the PS5 and the hotkeys, so show the first instead
-	if(argc < 3)
+	if(argc < 3 && !(argc == 2 && wcscmp(argv[1], L"--audio-gap-test") == 0))
 	{
 		bool from_update = g.relaunched || g.update_failed;
 		HANDLE single = CreateMutexW(NULL, FALSE, INSTANCE_MUTEX);

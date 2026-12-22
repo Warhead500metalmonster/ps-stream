@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.25"
+#define APP_VERSION "1.4.0"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -149,6 +149,9 @@
 // 2026-11-27 to 12-22 the longest that ended by itself took 7.9 s; the 7 that reached 15 s never did.
 #define STALL_MS 10000
 #define AUDIO_REOPEN_MS 2000
+#define AUDIO_SLOW_BELOW_MS 40
+// How far over the limit a backlog may be and still be caught up by playing faster
+#define AUDIO_FAST_MAX_MS 250
 #define IN_USE_QUIET_MS 15000
 // The PS5 frees Remote Play 6 to 8 s after our own last connection. Asking every second instead of
 // every two gets back in up to a second sooner.
@@ -204,6 +207,8 @@ typedef struct {
 	int ao_kbps; // audio only always asks for 360p, the least the PS5 accepts
 	int framegen; // draw a made picture between every two
 	int upscale; // UPSCALE_*
+	int sharpen; // 0 to 100, on top of it
+	int auto_quality; // pick the next connection's quality from how the last one went
 	int volume, buffer_ms, loss_pct, reconnect, no_controller, wifi_opt, autostart_audio, win_start, tray, auto_wake, gamepad;
 	int hotkey_audio, hotkey_video, hotkey_mute; // HKM_GETHOTKEY format
 	char device[256]; // empty is the system default
@@ -211,6 +216,8 @@ typedef struct {
 
 // How the picture is enlarged to the window
 enum { UPSCALE_PLAIN, UPSCALE_FSR, UPSCALE_RTX };
+// A little of it brought RTX's 1080p picture closest to a real one, and more took it further away
+#define SHARPEN_DEFAULT 20
 
 typedef struct {
 	int res, fps, kbps, h265;
@@ -268,7 +275,7 @@ static struct {
 	ChiakiOpusDecoder opus;
 	SDL_AudioDeviceID audio_dev;
 	uint32_t audio_channels, audio_rate;
-	bool audio_waiting, audio_trimming, audio_only, audio_refill;
+	bool audio_waiting, audio_trimming, audio_only, audio_refill, audio_fast, audio_even;
 	bool hevc_hw; // presets use H.265, see presets_hevc
 	int audio_target_ms;
 	DWORD audio_last_dropout, connected_at;
@@ -297,6 +304,7 @@ static struct {
 	int test_gap_n;
 	volatile LONG test_shown, test_shown_close; // demo test: new pictures drawn, and drawn too soon to be seen
 	unsigned video_stream_fps; // frames a second the PS5 was asked for, to space pictures out
+	volatile LONG settings_moved; // changed outside the UI, which has to take them over
 	volatile LONG video_made_fps10; // made pictures a second drawn between the PS5's own
 	UINT gpu_vendor; // PCI vendor of the graphics card that decodes video
 	volatile LONG haptics_logged; // the first DualSense vibration of a session was logged
@@ -312,6 +320,9 @@ static struct {
 	const wchar_t *update_note;
 	DWORD update_note_at;
 	HANDLE wlan;
+	int16_t *stretch_buf;
+	size_t stretch_buf_size;
+	volatile LONG audio_evened; // ms of sound taken out or added to keep the buffer level
 	int16_t *volume_buf;
 	int audio_fade_pos;
 	DWORD audio_opened_at;
@@ -565,6 +576,40 @@ static void audio_settings_cb(uint32_t channels, uint32_t rate, void *user)
 	audio_open();
 }
 
+// Makes a piece of sound shorter or longer without changing its pitch: one period of the wave is taken out
+// or played twice, with a crossfade where the ends meet. Returns the new length in samples per channel.
+// `out` has room for half as much again.
+static size_t audio_stretch(const int16_t *in, size_t n, uint32_t channels, bool shorter, int16_t *out)
+{
+	size_t best = n / 2;
+	double least = 1e30;
+	for(size_t period = n / 5; period <= n / 2; period += 2)
+	{
+		double off = 0;
+		for(size_t i = 0; i + period < n; i += 3)
+			off += abs(in[i * channels] - in[(i + period) * channels]);
+		off /= (double)(n - period);
+		if(off < least)
+		{
+			least = off;
+			best = period;
+		}
+	}
+	// From the wave as it goes on into the one a period later, or back into the one a period before
+	size_t start = shorter ? 0 : best, done = 0;
+	memcpy(out, in, start * channels * sizeof(int16_t));
+	done += start;
+	for(size_t i = 0; i < best; i++, done++)
+		for(uint32_t c = 0; c < channels; c++)
+		{
+			int from = in[(start + i) * channels + c], to = in[(shorter ? best + i : i) * channels + c];
+			out[done * channels + c] = (int16_t)(from + (to - from) * (int)i / (int)best);
+		}
+	size_t rest = shorter ? best * 2 : best;
+	memcpy(out + done * channels, in + rest * channels, (n - rest) * channels * sizeof(int16_t));
+	return done + n - rest;
+}
+
 static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user);
 
 static void audio_frame_cb(int16_t *buf, size_t samples_count, void *user)
@@ -658,7 +703,13 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 	// down, it left a skip and then a longer silence each time, 5 of each in 45 s of the 2026-12-12 gaps.
 	bool burst = !warming && g.audio_dropout_at && !g.audio_dropout_again && now - g.audio_dropout_at < AUDIO_BURST_WINDOW_MS
 		&& queued > (Uint32)(target + AUDIO_BURST_SLACK_MS) * bytes_per_ms;
-	if(burst || queued > (Uint32)(warming ? 2 * backlog_max : backlog_max) * bytes_per_ms)
+	// A burst is caught up by playing a little faster until it's gone, which nobody hears. Only one far
+	// over the limit is cut, as playing that much faster takes too long.
+	if((burst || queued > (Uint32)backlog_max * bytes_per_ms) && !warming)
+		g.audio_fast = true;
+	if(queued <= (Uint32)(target + AUDIO_DRAIN_SLACK_MS / 2) * bytes_per_ms || g.audio_waiting)
+		g.audio_fast = false;
+	if(queued > (Uint32)(warming ? 2 * backlog_max : backlog_max + AUDIO_FAST_MAX_MS) * bytes_per_ms)
 	{
 		// Wi-Fi bursts pile up here, after a gap: everything held back arrives at once. Throwing the
 		// whole backlog away and refilling cost a second silence right after the gap's own. The sound
@@ -721,6 +772,29 @@ static void audio_frame_locked(int16_t *buf, size_t samples_count, void *user)
 			g.audio_drained_at = now;
 			InterlockedIncrement(&g.audio_drained);
 			return;
+		}
+	}
+	// With little left in the buffer the sound plays a little slower, so it lasts until more comes
+	bool slow = !g.audio_waiting && !g.audio_fast && !warming && queued < (Uint32)(target < 2 * AUDIO_SLOW_BELOW_MS ? target / 2 : AUDIO_SLOW_BELOW_MS) * bytes_per_ms;
+	g.audio_even = !g.audio_even;
+	if((g.audio_fast && (g.audio_even || queued > (Uint32)backlog_max * bytes_per_ms)) || (slow && g.audio_even))
+	{
+		if(g.stretch_buf_size < count * 2)
+		{
+			int16_t *grown = realloc(g.stretch_buf, count * 2 * sizeof(int16_t));
+			if(grown)
+			{
+				g.stretch_buf = grown;
+				g.stretch_buf_size = count * 2;
+			}
+		}
+		if(g.stretch_buf_size >= count * 2)
+		{
+			size_t made = audio_stretch(buf, samples_count, g.audio_channels, g.audio_fast, g.stretch_buf);
+			InterlockedExchangeAdd(&g.audio_evened, (LONG)(abs((int)made - (int)samples_count) * 1000 / (int)g.audio_rate));
+			buf = g.stretch_buf;
+			samples_count = made;
+			count = made * g.audio_channels;
 		}
 	}
 	// Starting from silence on a loud sample makes a click, so ramp up over 10 ms
@@ -827,6 +901,8 @@ typedef struct {
 	UINT vendor; // PCI vendor of the GPU the decoder runs on
 	int vsr_logged; // width it was logged for
 	int upscale, prepared_upscale; // wanted, and what the processor was set up for
+	int sharpen, prepared_sharpen;
+	int rgb_w, rgb_h; // the picture handed to FSR: the stream's size to enlarge, the window's to only sharpen
 	// With FSR the processor only turns the picture into RGB at its own size, and FSR draws it
 	Fsr fsr;
 	bool fsr_open, fsr_failed, by_fsr;
@@ -1203,12 +1279,16 @@ static void gpu_super_resolution(GpuView *v, int src_w, int src_h, int dest_w, i
 // Must be called with the device lock held
 static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 {
-	if(f->width != v->src_w || f->height != v->src_h || out_w != v->out_w || out_h != v->out_h || !v->vp || v->upscale != v->prepared_upscale)
+	if(f->width != v->src_w || f->height != v->src_h || out_w != v->out_w || out_h != v->out_h || !v->vp || v->upscale != v->prepared_upscale || !v->sharpen != !v->prepared_sharpen)
 	{
+		v->prepared_sharpen = v->sharpen;
 		v->prepared_upscale = v->upscale;
 		v->dest = gpu_fit(f->width, f->height, out_w, out_h);
-		// FSR only enlarges. It isn't put on top of RTX, whose picture it brought no closer to the real one.
-		v->by_fsr = v->upscale == UPSCALE_FSR && !v->fsr_failed && v->dest.right - v->dest.left > f->width;
+		// FSR only enlarges, but its sharpening goes on top of the others too when asked for
+		bool enlarge = v->upscale == UPSCALE_FSR && v->dest.right - v->dest.left > f->width;
+		v->by_fsr = (enlarge || v->sharpen) && !v->fsr_failed;
+		v->rgb_w = enlarge ? f->width : v->dest.right - v->dest.left;
+		v->rgb_h = enlarge ? f->height : v->dest.bottom - v->dest.top;
 		if(v->by_fsr && !v->fsr_open)
 		{
 			v->fsr_open = fsr_open(&v->fsr, v->hw->device, v->hw->device_context);
@@ -1217,7 +1297,7 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 			if(v->fsr_failed)
 				CHIAKI_LOGW(&g.log, "FSR isn't available: %s", v->fsr.error);
 		}
-		if(v->by_fsr)
+		if(v->by_fsr && enlarge)
 			CHIAKI_LOGI(&g.log, "FSR draws %dx%d at %ldx%ld", f->width, f->height, v->dest.right - v->dest.left, v->dest.bottom - v->dest.top);
 		gpu_target_clear(v);
 		if(v->vp)
@@ -1235,8 +1315,8 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 		desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
 		desc.InputWidth = f->width;
 		desc.InputHeight = f->height;
-		desc.OutputWidth = v->by_fsr ? f->width : out_w;
-		desc.OutputHeight = v->by_fsr ? f->height : out_h;
+		desc.OutputWidth = v->by_fsr ? v->rgb_w : out_w;
+		desc.OutputHeight = v->by_fsr ? v->rgb_h : out_h;
 		desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 		if(FAILED(ID3D11VideoDevice_CreateVideoProcessorEnumerator(v->vdev, &desc, &v->vpe))
 			|| FAILED(ID3D11VideoDevice_CreateVideoProcessor(v->vdev, v->vpe, 0, &v->vp)))
@@ -1255,11 +1335,12 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 		// was scaled in too and showed as a black band along the bottom.
 		RECT src = { 0, 0, f->width, f->height };
 		ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src);
-		RECT dest = v->by_fsr ? src : v->dest;
+		RECT rgb_whole = { 0, 0, v->rgb_w, v->rgb_h };
+		RECT dest = v->by_fsr ? rgb_whole : v->dest;
 		ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &dest);
-		RECT target = { 0, 0, v->by_fsr ? f->width : out_w, v->by_fsr ? f->height : out_h };
+		RECT target = { 0, 0, v->by_fsr ? v->rgb_w : out_w, v->by_fsr ? v->rgb_h : out_h };
 		ID3D11VideoContext_VideoProcessorSetOutputTargetRect(v->vctx, v->vp, TRUE, &target);
-		if(!v->by_fsr)
+		if(!enlarge)
 			gpu_super_resolution(v, f->width, f->height, dest.right - dest.left, dest.bottom - dest.top);
 		v->src_w = f->width;
 		v->src_h = f->height;
@@ -1284,7 +1365,7 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 		HRESULT hr = S_OK;
 		if(v->by_fsr)
 		{
-			D3D11_TEXTURE2D_DESC rd = { .Width = (UINT)f->width, .Height = (UINT)f->height, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
+			D3D11_TEXTURE2D_DESC rd = { .Width = (UINT)v->rgb_w, .Height = (UINT)v->rgb_h, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_B8G8R8A8_UNORM,
 				.SampleDesc = { 1, 0 }, .Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE };
 			if(back)
 				hr = ID3D11Device_CreateRenderTargetView(v->hw->device, (ID3D11Resource *)back, NULL, &v->target);
@@ -1431,6 +1512,10 @@ static bool gpu_draw(GpuView *v, const AVFrame *f, ID3D11Texture2D *made, bool f
 	ID3D11VideoProcessorInputView *in = ok && made ? gpu_input(v, made, 0) : ok ? gpu_visible(v, f, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]) : NULL;
 	if(ok && !in && !made)
 		in = gpu_input(v, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]);
+	// On its own, 0.4 to 0.7 brought FSR closest to a real 1080p picture
+	float sharp = v->sharpen / 100.0f;
+	if(v->upscale == UPSCALE_FSR)
+		sharp = 0.4f + sharp * 0.6f;
 	int at = -1;
 	if(in && v->wdev)
 	{
@@ -1446,7 +1531,7 @@ static bool gpu_draw(GpuView *v, const AVFrame *f, ID3D11Texture2D *made, bool f
 	{
 		D3D11_VIDEO_PROCESSOR_STREAM stream = { .Enable = TRUE, .pInputSurface = in };
 		ok = SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, at >= 0 && !v->by_fsr ? v->shared[at].out : v->out, 0, 1, &stream))
-			&& (!v->by_fsr || fsr_draw(&v->fsr, v->rgb_in, f->width, f->height, at >= 0 ? v->shared[at].target : v->target, v->dest));
+			&& (!v->by_fsr || fsr_draw(&v->fsr, v->rgb_in, v->rgb_w, v->rgb_h, at >= 0 ? v->shared[at].target : v->target, v->dest, sharp));
 		if(at >= 0)
 			IDXGIKeyedMutex_ReleaseSync(v->shared[at].turn, 0);
 		else if(ok)
@@ -1638,6 +1723,7 @@ static bool screen_fast_enough(HWND hwnd, double stream_fps)
 #define FG_GPU_SHARE 0.3
 // After a longer gap than this many pictures the two around it have too little to do with each other
 #define FG_GAP_PICTURES 2.5
+#define FG_CAPPED_REST_MS 300000.0
 
 static DWORD WINAPI video_thread_main(void *arg)
 {
@@ -1703,7 +1789,8 @@ static DWORD WINAPI video_thread_main(void *arg)
 	FrameGen fg;
 	bool fg_open = false, fg_failed = false, fg_screen = true, fg_said = false;
 	ID3D11Texture2D *made = NULL; // on screen between `before` and `last`, until real_at
-	double real_at = 0, popped_at = 0, fg_screen_at = -1e9;
+	double real_at = 0, popped_at = 0, fg_screen_at = -1e9, fg_capped_at = 0;
+	int fg_capped = 0; // stats windows in a row in which next to none were shown
 	int stat_made = 0;
 	while((renderer || on_gpu) && !g.video_stop)
 	{
@@ -1744,9 +1831,10 @@ static DWORD WINAPI video_thread_main(void *arg)
 			CHIAKI_LOGI(&g.log, "Video window %s", show_window ? "shown" : "hidden");
 		}
 		Settings look = settings_get();
-		if(on_gpu && gpu.upscale != look.upscale)
+		if(on_gpu && (gpu.upscale != look.upscale || gpu.sharpen != look.sharpen))
 		{
 			gpu.upscale = look.upscale;
+			gpu.sharpen = look.sharpen;
 			dirty = true;
 		}
 		if(look.framegen && now_ms() - fg_screen_at > 2000)
@@ -1754,12 +1842,16 @@ static DWORD WINAPI video_thread_main(void *arg)
 			fg_screen_at = now_ms();
 			fg_screen = !video_hwnd || screen_fast_enough(video_hwnd, 1000 / frame_ms);
 		}
-		bool generate = look.framegen && on_gpu && !fg_failed && fg_screen && g.want_video;
+		if(!look.framegen)
+			fg_capped_at = 0; // switched off and on again tries anew
+		else if(fg_capped_at && now_ms() - fg_capped_at > FG_CAPPED_REST_MS)
+			fg_capped_at = 0;
+		bool generate = look.framegen && on_gpu && !fg_failed && fg_screen && !fg_capped_at && g.want_video;
 		if(generate != fg_said)
 		{
 			fg_said = generate;
 			CHIAKI_LOGI(&g.log, "Frame generation %s", generate ? "on: a made picture between every two" : !look.framegen ? "off"
-				: !fg_screen ? "off: this screen can't show twice the pictures" : "off for now");
+				: !fg_screen ? "off: this screen can't show twice the pictures" : fg_capped_at ? "off: the made pictures don't reach the screen" : "off for now");
 		}
 		SDL_Event e;
 		int wait_ms = 100;
@@ -2046,6 +2138,15 @@ static DWORD WINAPI video_thread_main(void *arg)
 			// Those the screen had no time for don't count
 			LONG on_screen = on_gpu && gpu.wdev ? InterlockedExchange(&gpu.wshown, 0) - stat_frames : stat_made;
 			on_screen = on_screen < 0 ? 0 : on_screen > stat_made ? stat_made : on_screen;
+			// A frame rate limit in the graphics driver does this: 0 of 52 a second were shown on 2026-12-22, with
+			// NVIDIA's "Max Frame Rate" at 60. Making them only cost time then, and pushed real ones out.
+			fg_capped = stat_made > 20 && on_screen * 4 < stat_made ? fg_capped + 1 : 0;
+			if(fg_capped >= 2)
+			{
+				fg_capped = 0;
+				fg_capped_at = now_ms();
+				set_status(L"2x kare durdu: ekran kartı bu kadar kareyi göstermiyor. NVIDIA ayarlarında \"Maksimum kare hızı\" sınırı varsa kaldır");
+			}
 			g.video_made_fps10 = (LONG)(on_screen * 10000.0 / (now_ms() - stat_start));
 			InterlockedExchangeAdd(&g.video_lost_total, stat_lost);
 			InterlockedExchangeAdd(&g.video_frames_total, stat_frames);
@@ -2520,6 +2621,50 @@ static DWORD WINAPI gamepad_main(void *arg)
 
 // ---------- session ----------
 
+static const Preset *preset_at(int i);
+static void config_save_settings(const Settings *s);
+
+// Automatic quality: which preset the next connection starts at, or -1 to stay. Only between connections,
+// as a change means connecting again, and lowering it in the middle of a bad spell never helped in the
+// sessions looked at. 360p is left out, as the PS5 repairs lost frames worst there, and so is 60 FPS,
+// which asks more of the Wi-Fi than a session at 30 can tell.
+#define AUTO_LOWEST 1
+#define AUTO_HIGHEST 3
+static int quality_next(const Settings *s, double minutes, double lost_a_minute, double fps)
+{
+	bool bad = minutes >= 1 && (lost_a_minute > 40 || fps < s->fps * 0.8), good = minutes >= 3 && lost_a_minute < 6 && fps > s->fps * 0.95;
+	int lower = -1, higher = -1;
+	for(int i = AUTO_LOWEST; i <= AUTO_HIGHEST; i++)
+	{
+		if(preset_at(i)->kbps < s->kbps)
+			lower = i;
+		if(higher < 0 && preset_at(i)->kbps > s->kbps)
+			higher = i;
+	}
+	return bad ? lower : good ? higher : -1;
+}
+
+static void quality_auto(double minutes)
+{
+	Settings s = settings_get();
+	if(!s.auto_quality || g.audio_only)
+		return;
+	int next = quality_next(&s, minutes, g.video_lost_total / minutes, g.video_frames_total / (minutes * 60));
+	if(next < 0)
+		return;
+	const Preset *p = preset_at(next);
+	CHIAKI_LOGI(&g.log, "Automatic quality: %s to %dp at %d kbps from the next connection", p->kbps < s.kbps ? "down" : "up", resolutions[p->res].height, p->kbps);
+	EnterCriticalSection(&g.lock);
+	g.settings.res = p->res;
+	g.settings.fps = p->fps;
+	g.settings.kbps = p->kbps;
+	g.settings.h265 = p->h265;
+	s = g.settings;
+	LeaveCriticalSection(&g.lock);
+	config_save_settings(&s);
+	InterlockedExchange(&g.settings_moved, 1);
+}
+
 // One line per session with what the 30 s reports say piece by piece, so sessions and days can be
 // compared at a glance. The 3-frame gaps are the loop that broke up the picture at low bitrates.
 static void session_summary(void)
@@ -2541,6 +2686,7 @@ static void session_summary(void)
 		snprintf(modem, sizeof(modem), ", modem ping lost %ld of %ld", (long)g.sess_modem_lost, (long)g.sess_modem_sent);
 	CHIAKI_LOGI(&g.log, "Session summary: %.1f min, %s, %.2f audio dropouts a minute, longest sound gap %ld ms%s",
 			minutes, video, g.audio_dropouts / minutes, (long)g.sess_gap_max, modem);
+	quality_auto(minutes);
 }
 
 static void session_event_cb(ChiakiEvent *event, void *user)
@@ -3723,6 +3869,8 @@ static void config_load(void)
 	g.hevc_hw = s->hw && hevc_hw_supported();
 	g.gpu_vendor = gpu_vendor();
 	s->framegen = config_int("framegen", 0, 0, 1);
+	s->sharpen = config_int("sharpen", SHARPEN_DEFAULT, 0, 100);
+	s->auto_quality = config_int("auto_quality", 0, 0, 1);
 	// RTX Video Super Resolution was always on where there is one, before there was a choice
 	s->upscale = config_int("upscale", g.gpu_vendor == VENDOR_NVIDIA ? UPSCALE_RTX : UPSCALE_PLAIN, UPSCALE_PLAIN, UPSCALE_RTX);
 	if(s->upscale == UPSCALE_RTX && g.gpu_vendor != VENDOR_NVIDIA)
@@ -3790,6 +3938,8 @@ static void config_save_settings(const Settings *s)
 	config_set_int("h265", s->h265);
 	config_set_int("hw", s->hw);
 	config_set_int("framegen", s->framegen);
+	config_set_int("sharpen", s->sharpen);
+	config_set_int("auto_quality", s->auto_quality);
 	config_set_int("upscale", s->upscale);
 	config_set_int("ao_kbps", s->ao_kbps);
 	config_set_int("volume", s->volume);
