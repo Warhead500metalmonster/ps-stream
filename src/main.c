@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.3.24"
+#define APP_VERSION "1.3.25"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -834,6 +834,14 @@ typedef struct {
 	ID3D11ShaderResourceView *rgb_in;
 	ID3D11RenderTargetView *target;
 	RECT dest;
+	// A window that covers the screen makes Present wait for the screen, 17 ms at 60 Hz. On the decoder's
+	// device that kept the decoder waiting as well, so the window has a device of its own, and finished
+	// pictures cross over in `shared`. Where that can't be had, wdev is NULL and all is on the decoder's.
+	ID3D11Device *wdev;
+	ID3D11DeviceContext *wctx;
+	ID3D11Texture2D *shared, *wshared;
+	int shared_w, shared_h; // the picture is in its top left corner
+	IDXGIKeyedMutex *turn, *wturn; // 0: the decoder's device may draw, 1: the window's may copy
 } GpuView;
 
 static void gpu_views_clear(GpuView *v)
@@ -844,6 +852,43 @@ static void gpu_views_clear(GpuView *v)
 	if(v->crop_in)
 		ID3D11VideoProcessorInputView_Release(v->crop_in);
 	v->crop_in = NULL;
+}
+
+static void gpu_shared_clear(GpuView *v)
+{
+	FG_RELEASE(v->turn);
+	FG_RELEASE(v->wturn);
+	FG_RELEASE(v->wshared);
+	FG_RELEASE(v->shared);
+	v->shared_w = v->shared_h = 0;
+}
+
+// At least w x h. It's as large as the screen from the start, so a window being resized doesn't need a new
+// one at every step.
+static bool gpu_shared_make(GpuView *v, int w, int h)
+{
+	if(v->shared && w <= v->shared_w && h <= v->shared_h)
+		return true;
+	int screen_w = GetSystemMetrics(SM_CXSCREEN), screen_h = GetSystemMetrics(SM_CYSCREEN);
+	w = w > screen_w ? w : screen_w;
+	h = h > screen_h ? h : screen_h;
+	w = w > v->shared_w ? w : v->shared_w;
+	h = h > v->shared_h ? h : v->shared_h;
+	gpu_shared_clear(v);
+	D3D11_TEXTURE2D_DESC td = { .Width = (UINT)w, .Height = (UINT)h, .MipLevels = 1, .ArraySize = 1, .Format = DXGI_FORMAT_B8G8R8A8_UNORM, .SampleDesc = { 1, 0 },
+		.Usage = D3D11_USAGE_DEFAULT, .BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, .MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX };
+	IDXGIResource *res = NULL;
+	HANDLE handle = NULL;
+	bool ok = SUCCEEDED(ID3D11Device_CreateTexture2D(v->hw->device, &td, NULL, &v->shared))
+		&& SUCCEEDED(ID3D11Texture2D_QueryInterface(v->shared, &IID_IDXGIResource, (void **)&res))
+		&& SUCCEEDED(IDXGIResource_GetSharedHandle(res, &handle))
+		&& SUCCEEDED(ID3D11Device_OpenSharedResource(v->wdev, handle, &IID_ID3D11Texture2D, (void **)&v->wshared))
+		&& SUCCEEDED(ID3D11Texture2D_QueryInterface(v->shared, &IID_IDXGIKeyedMutex, (void **)&v->turn))
+		&& SUCCEEDED(ID3D11Texture2D_QueryInterface(v->wshared, &IID_IDXGIKeyedMutex, (void **)&v->wturn));
+	FG_RELEASE(res);
+	v->shared_w = w;
+	v->shared_h = h;
+	return ok;
 }
 
 static void gpu_target_clear(GpuView *v)
@@ -874,8 +919,11 @@ static void gpu_close(GpuView *v)
 		ID3D11VideoProcessor_Release(v->vp);
 	if(v->vpe)
 		ID3D11VideoProcessorEnumerator_Release(v->vpe);
+	gpu_shared_clear(v);
 	if(v->swap)
 		IDXGISwapChain_Release(v->swap);
+	FG_RELEASE(v->wctx);
+	FG_RELEASE(v->wdev);
 	if(v->vctx1)
 		ID3D11VideoContext1_Release(v->vctx1);
 	if(v->vctx)
@@ -918,9 +966,21 @@ static bool gpu_open(GpuView *v, SDL_Window *window, AVBufferRef *device)
 		desc.OutputWindow = v->hwnd;
 		desc.Windowed = TRUE;
 		desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-		v->hw->lock(v->hw->lock_ctx);
-		ok = SUCCEEDED(IDXGIFactory_CreateSwapChain(factory, (IUnknown *)v->hw->device, &desc, &v->swap));
-		v->hw->unlock(v->hw->lock_ctx);
+		IDXGIDevice1 *wdxgi = NULL;
+		if(SUCCEEDED(D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, NULL, 0, NULL, 0, D3D11_SDK_VERSION, &v->wdev, NULL, &v->wctx))
+			&& SUCCEEDED(ID3D11Device_QueryInterface(v->wdev, &IID_IDXGIDevice1, (void **)&wdxgi)))
+			IDXGIDevice1_SetMaximumFrameLatency(wdxgi, 1); // three by default, which showed pictures up to 50 ms late
+		FG_RELEASE(wdxgi);
+		if(!v->wdev || !gpu_shared_make(v, 64, 64) || FAILED(IDXGIFactory_CreateSwapChain(factory, (IUnknown *)v->wdev, &desc, &v->swap)))
+		{
+			CHIAKI_LOGW(&g.log, "The window can't have a graphics device of its own, drawing on the decoder's");
+			gpu_shared_clear(v);
+			FG_RELEASE(v->wctx);
+			FG_RELEASE(v->wdev);
+			v->hw->lock(v->hw->lock_ctx);
+			ok = SUCCEEDED(IDXGIFactory_CreateSwapChain(factory, (IUnknown *)v->hw->device, &desc, &v->swap));
+			v->hw->unlock(v->hw->lock_ctx);
+		}
 		if(ok)
 			IDXGIFactory_MakeWindowAssociation(factory, v->hwnd, DXGI_MWA_NO_ALT_ENTER); // F11 stays SDL's
 	}
@@ -987,7 +1047,7 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 	{
 		v->prepared_upscale = v->upscale;
 		v->dest = gpu_fit(f->width, f->height, out_w, out_h);
-		// FSR only enlarges
+		// FSR only enlarges. It isn't put on top of RTX, whose picture it brought no closer to the real one.
 		v->by_fsr = v->upscale == UPSCALE_FSR && !v->fsr_failed && v->dest.right - v->dest.left > f->width;
 		if(v->by_fsr && !v->fsr_open)
 		{
@@ -1036,6 +1096,8 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 		ID3D11VideoContext_VideoProcessorSetStreamSourceRect(v->vctx, v->vp, 0, TRUE, &src);
 		RECT dest = v->by_fsr ? src : v->dest;
 		ID3D11VideoContext_VideoProcessorSetStreamDestRect(v->vctx, v->vp, 0, TRUE, &dest);
+		RECT target = { 0, 0, v->by_fsr ? f->width : out_w, v->by_fsr ? f->height : out_h };
+		ID3D11VideoContext_VideoProcessorSetOutputTargetRect(v->vctx, v->vp, TRUE, &target);
 		if(!v->by_fsr)
 			gpu_super_resolution(v, f->width, f->height, dest.right - dest.left, dest.bottom - dest.top);
 		v->src_w = f->width;
@@ -1043,10 +1105,23 @@ static bool gpu_prepare(GpuView *v, const AVFrame *f, int out_w, int out_h)
 	}
 	if(!v->out)
 	{
+		if(v->wctx)
+		{
+			// The card lets go of the old buffer only once it's told so
+			ID3D11DeviceContext_ClearState(v->wctx);
+			ID3D11DeviceContext_Flush(v->wctx);
+		}
 		if(FAILED(IDXGISwapChain_ResizeBuffers(v->swap, 0, out_w, out_h, DXGI_FORMAT_UNKNOWN, 0)))
 			return false;
 		ID3D11Texture2D *back = NULL;
-		if(FAILED(IDXGISwapChain_GetBuffer(v->swap, 0, &IID_ID3D11Texture2D, (void **)&back)))
+		if(v->wdev)
+		{
+			if(!gpu_shared_make(v, out_w, out_h))
+				return false;
+			back = v->shared;
+			ID3D11Texture2D_AddRef(back);
+		}
+		else if(FAILED(IDXGISwapChain_GetBuffer(v->swap, 0, &IID_ID3D11Texture2D, (void **)&back)))
 			return false;
 		HRESULT hr = S_OK;
 		if(v->by_fsr)
@@ -1191,15 +1266,36 @@ static bool gpu_draw(GpuView *v, const AVFrame *f, ID3D11Texture2D *made)
 	ID3D11VideoProcessorInputView *in = ok && made ? gpu_input(v, made, 0) : ok ? gpu_visible(v, f, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]) : NULL;
 	if(ok && !in && !made)
 		in = gpu_input(v, (ID3D11Texture2D *)f->data[0], (UINT)(intptr_t)f->data[1]);
-	if(in)
+	bool turn = in && (!v->wdev || IDXGIKeyedMutex_AcquireSync(v->turn, 0, 500) == S_OK);
+	if(turn)
 	{
 		D3D11_VIDEO_PROCESSOR_STREAM stream = { .Enable = TRUE, .pInputSurface = in };
 		ok = SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(v->vctx, v->vp, v->out, 0, 1, &stream))
-			&& (!v->by_fsr || fsr_draw(&v->fsr, v->rgb_in, f->width, f->height, v->target, v->dest))
-			&& SUCCEEDED(IDXGISwapChain_Present(v->swap, 0, 0));
+			&& (!v->by_fsr || fsr_draw(&v->fsr, v->rgb_in, f->width, f->height, v->target, v->dest));
+		if(v->wdev)
+			IDXGIKeyedMutex_ReleaseSync(v->turn, ok ? 1 : 0);
+		else if(ok)
+			ok = SUCCEEDED(IDXGISwapChain_Present(v->swap, 0, 0));
 	}
 	v->hw->unlock(v->hw->lock_ctx);
-	return ok && in;
+	if(!ok || !turn)
+		return false;
+	if(v->wdev)
+	{
+		ID3D11Texture2D *back = NULL;
+		if(IDXGIKeyedMutex_AcquireSync(v->wturn, 1, 500) != S_OK)
+			return false;
+		ok = SUCCEEDED(IDXGISwapChain_GetBuffer(v->swap, 0, &IID_ID3D11Texture2D, (void **)&back));
+		if(ok)
+		{
+			D3D11_BOX box = { 0, 0, 0, (UINT)v->out_w, (UINT)v->out_h, 1 };
+			ID3D11DeviceContext_CopySubresourceRegion(v->wctx, (ID3D11Resource *)back, 0, 0, 0, 0, (ID3D11Resource *)v->wshared, 0, &box);
+		}
+		FG_RELEASE(back);
+		IDXGIKeyedMutex_ReleaseSync(v->wturn, 0);
+		ok = ok && SUCCEEDED(IDXGISwapChain_Present(v->swap, 0, 0));
+	}
+	return ok;
 }
 
 #ifdef PSSTREAM_TEST
@@ -1215,16 +1311,18 @@ static void gpu_shot(GpuView *v, const char *path)
 	desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
 	desc.MiscFlags = 0;
 	D3D11_MAPPED_SUBRESOURCE map;
+	ID3D11Device *dev = v->wdev ? v->wdev : v->hw->device;
+	ID3D11DeviceContext *ctx = v->wdev ? v->wctx : v->hw->device_context;
 	v->hw->lock(v->hw->lock_ctx);
-	if(SUCCEEDED(ID3D11Device_CreateTexture2D(v->hw->device, &desc, NULL, &copy)))
+	if(SUCCEEDED(ID3D11Device_CreateTexture2D(dev, &desc, NULL, &copy)))
 	{
-		ID3D11DeviceContext_CopyResource(v->hw->device_context, (ID3D11Resource *)copy, (ID3D11Resource *)back);
-		if(SUCCEEDED(ID3D11DeviceContext_Map(v->hw->device_context, (ID3D11Resource *)copy, 0, D3D11_MAP_READ, 0, &map)))
+		ID3D11DeviceContext_CopyResource(ctx, (ID3D11Resource *)copy, (ID3D11Resource *)back);
+		if(SUCCEEDED(ID3D11DeviceContext_Map(ctx, (ID3D11Resource *)copy, 0, D3D11_MAP_READ, 0, &map)))
 		{
 			SDL_Surface *s = SDL_CreateRGBSurfaceWithFormatFrom(map.pData, desc.Width, desc.Height, 32, map.RowPitch, SDL_PIXELFORMAT_ARGB8888);
 			SDL_SaveBMP(s, path);
 			SDL_FreeSurface(s);
-			ID3D11DeviceContext_Unmap(v->hw->device_context, (ID3D11Resource *)copy, 0);
+			ID3D11DeviceContext_Unmap(ctx, (ID3D11Resource *)copy, 0);
 		}
 		ID3D11Texture2D_Release(copy);
 	}
@@ -1595,6 +1693,14 @@ static DWORD WINAPI video_thread_main(void *arg)
 					tex_w = f->width;
 					tex_h = f->height;
 					video_shape_set(window, &pic_shape, tex_w, tex_h);
+#ifdef PSSTREAM_TEST
+					// Covers the screen like full screen does, but behind every other window
+					if(GetEnvironmentVariableW(L"PSSTREAM_TEST_FULL", NULL, 0))
+					{
+						SDL_SetWindowBordered(window, SDL_FALSE);
+						SetWindowPos(video_hwnd, HWND_BOTTOM, 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), SWP_NOACTIVATE);
+					}
+#endif
 					CHIAKI_LOGI(&g.log, "Video: %dx%d, hardware decoding, drawn on the GPU", tex_w, tex_h);
 					AVCodecContext *cc = g.decoder.codec_context;
 					if(cc)
@@ -1602,7 +1708,7 @@ static DWORD WINAPI video_thread_main(void *arg)
 				}
 				double popped = now_ms(), since = popped - popped_at;
 				popped_at = popped;
-				if(generate && !fg_open)
+				if(generate && !fg_open && framegen_ready())
 				{
 					gpu.hw->lock(gpu.hw->lock_ctx);
 					fg_open = framegen_open(&fg, gpu.hw->device, gpu.hw->device_context);
@@ -1617,6 +1723,13 @@ static DWORD WINAPI video_thread_main(void *arg)
 					else if(last && since < frame_ms * FG_GAP_PICTURES)
 						made = framegen_make(&fg);
 					gpu.hw->unlock(gpu.hw->lock_ctx);
+					if(fg.made_n > 60 && fg.gpu_ms > frame_ms * FG_GPU_SHARE && !fg.light)
+					{
+						CHIAKI_LOGI(&g.log, "Frame generation takes %.1f ms for each picture, going on with the light way", fg.gpu_ms);
+						fg.light = true;
+						fg.made_n = 0;
+						fg.gpu_ms = 0;
+					}
 					if(fg.made_n > 60 && fg.gpu_ms > frame_ms * FG_GPU_SHARE)
 					{
 						snprintf(fg.error, sizeof(fg.error), "this graphics card takes %.1f ms for each picture", fg.gpu_ms);
@@ -1689,7 +1802,7 @@ static DWORD WINAPI video_thread_main(void *arg)
 				InterlockedIncrement(&g.test_shown);
 				if(t0 - shown_at < 12)
 					InterlockedIncrement(&g.test_shown_close);
-				if(shown_at && t0 - shown_at < 200)
+				if(shown_at && t0 - shown_at < 200 && g.test_shown > 90) // the start is another matter
 				{
 					g.test_gap_sum += t0 - shown_at;
 					g.test_gap_sq += (t0 - shown_at) * (t0 - shown_at);

@@ -163,7 +163,7 @@ static bool fsr_draw(Fsr *f, ID3D11ShaderResourceView *in, int src_w, int src_h,
 		f->w = w;
 		f->h = h;
 	}
-	FsrParams p = { { (float)src_w, (float)src_h }, { (float)w, (float)h }, { (float)dest.left, (float)dest.top }, 0.7f, 0 };
+	FsrParams p = { { (float)src_w, (float)src_h }, { (float)w, (float)h }, { (float)dest.left, (float)dest.top }, 0.5f, 0 }; // 0.4 to 0.7 came closest to a real 1080p picture
 	ID3D11ShaderResourceView *none = NULL;
 	ID3D11UnorderedAccessView *no_out = NULL;
 	ID3D11RenderTargetView *no_target = NULL;

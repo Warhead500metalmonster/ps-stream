@@ -17,9 +17,10 @@
 
 static const char fg_hlsl[] =
 "cbuffer P : register(b0) { float2 size; float2 grid; float scale; float coarse; float2 full; };\n"
+"#define PULL 0.015\n"
 "SamplerState lin : register(s0);\n"
-"Texture2D<float> A : register(t0);\n"
-"Texture2D<float> B : register(t1);\n"
+"Texture2D<float2> A : register(t0);\n"
+"Texture2D<float2> B : register(t1);\n"
 "Texture2D<float4> F : register(t2);\n" // motion found one level up, or the finished one
 "Texture2D<float4> S : register(t3);\n"
 "Texture2D<float2> AC : register(t4);\n"
@@ -30,15 +31,26 @@ static const char fg_hlsl[] =
 
 "[numthreads(8,8,1)] void down(uint3 id : SV_DispatchThreadID) {\n"
 "  if(any(id.xy >= (uint2)size)) return;\n"
-"  O1[id.xy] = A.SampleLevel(lin, (id.xy + 0.5) / size, 0);\n"
+"  O1[id.xy] = A.SampleLevel(lin, (id.xy + 0.5) / size, 0).x;\n"
 "}\n"
+
+// Brightness, and how a pixel stands out from what is around it. The second stays the same when a light
+// comes on or a shadow passes, so motion can be followed through that.
+"[numthreads(8,8,1)] void shape(uint3 id : SV_DispatchThreadID) {\n"
+"  if(any(id.xy >= (uint2)size)) return;\n"
+"  int2 last = int2(size) - 1; float m = 0;\n"
+"  [unroll] for(int y = -2; y <= 2; y++) [unroll] for(int x = -2; x <= 2; x++) m += A[clamp(int2(id.xy) + int2(x, y), 0, last)].x;\n"
+"  float v = A[id.xy].x; m /= 25;\n"
+"  O2[id.xy] = float2(v, saturate(0.5 + 0.5 * (v - m) / (m + 0.1)));\n"
+"}\n"
+"float apart(float2 a, float2 b) { float2 d = abs(a - b); return d.x * 0.3 + d.y * 1.2; }\n"
 
 // How badly the two pictures fit around c when moved by d, both in pixels of this level
 "float fit(float2 c, float2 d) {\n"
 "  float s = 0;\n"
 "  [loop] for(int y = -4; y < 4; y++) [loop] for(int x = -4; x < 4; x++) {\n"
 "    float2 p = c + float2(x, y) + 0.5;\n"
-"    s += abs(A.SampleLevel(lin, (p - d) / size, 0) - B.SampleLevel(lin, (p + d) / size, 0));\n"
+"    s += apart(A.SampleLevel(lin, (p - d) / size, 0), B.SampleLevel(lin, (p + d) / size, 0));\n"
 "  }\n"
 "  return s / 64;\n"
 "}\n"
@@ -62,6 +74,8 @@ static const char fg_hlsl[] =
 "      if(r < e) { e = r; best = d; }\n"
 "    }\n"
 "  }\n"
+"  float2 old = S[id.xy].xy / scale; float ro = fit(c, old) + 0.001;\n"
+"  if(ro < e) { e = ro; best = old; }\n"
 "  [loop] for(float step = coarse > 0 ? 0.5 : 1; step > 0.2; step *= 0.5) {\n"
 "    float2 from = best;\n"
 "    [loop] for(int y = -1; y <= 1; y++) [loop] for(int x = -1; x <= 1; x++) {\n"
@@ -73,18 +87,20 @@ static const char fg_hlsl[] =
 "  O4[id.xy] = float4(best * scale, e, 0);\n"
 "}\n"
 
-// A lone block that disagrees with all its neighbours is nearly always wrong
-"[numthreads(8,8,1)] void smooth(uint3 id : SV_DispatchThreadID) {\n"
+// Blocks agree with those around them: each takes the motion, its own or a neighbour's, that both fits the
+// pictures and is close to the others. Run several times, so a good motion travels into blocks that found none.
+"[numthreads(4,4,1)] void agree(uint3 id : SV_DispatchThreadID) {\n"
 "  if(any(id.xy >= (uint2)grid)) return;\n"
-"  float4 v[9]; int n = 0;\n"
-"  for(int y = -1; y <= 1; y++) for(int x = -1; x <= 1; x++) v[n++] = F[clamp(int2(id.xy) + int2(x, y), 0, int2(grid) - 1)];\n"
-"  float4 best = v[4]; float least = 1e9;\n"
-"  for(int i = 0; i < 9; i++) {\n"
-"    float sum = i == 4 ? -4 : 0;\n"
-"    for(int j = 0; j < 9; j++) sum += min(length(v[i].xy - v[j].xy), 24);\n"
-"    if(sum < least) { least = sum; best = v[i]; }\n"
+"  float2 c = id.xy * 4 + 2; float3 v[9]; int n = 0;\n"
+"  for(int y = -1; y <= 1; y++) for(int x = -1; x <= 1; x++) v[n++] = F[clamp(int2(id.xy) + int2(x, y), 0, int2(grid) - 1)].xyz;\n"
+"  float2 best = 0; float least = 1e9, e = 0;\n"
+"  [loop] for(int i = 0; i < 9; i++) {\n"
+"    float sum = 0;\n"
+"    for(int j = 0; j < 9; j++) sum += min(length(v[i].xy - v[j].xy) / scale, 8);\n"
+"    float f = i == 4 ? v[4].z : fit(c, v[i].xy / scale), r = f + sum * PULL;\n"
+"    if(r < least) { least = r; best = v[i].xy; e = f; }\n"
 "  }\n"
-"  O4[id.xy] = float4(best.xy, v[4].z, 0);\n"
+"  O4[id.xy] = float4(best, e, 0);\n"
 "}\n"
 
 // How well the whole picture fits: after a cut to another scene nothing does
@@ -96,26 +112,42 @@ static const char fg_hlsl[] =
 "}\n"
 
 "float near_fit(float2 p, float2 d) {\n" // p and d in half-size pixels
-"  float s = 0;\n"
-"  [unroll] for(int y = -1; y <= 1; y++) [unroll] for(int x = -1; x <= 1; x++) {\n"
-"    float2 q = p + float2(x, y) * 1.5;\n"
-"    s += abs(A.SampleLevel(lin, (q - d) / size, 0) - B.SampleLevel(lin, (q + d) / size, 0));\n"
+"  float s = 0, all = 0;\n"
+"  [loop] for(int i = 0; i < 21; i++) {\n"
+"    int k = i + 1 + (i > 2) + (i > 17); float2 o = float2(k % 5 - 2, k / 5 - 2);\n" // 5x5 without its corners
+"    float2 q = p + o; float w = 1 / (1.0 + 0.5 * dot(o, o));\n"
+"    s += w * apart(A.SampleLevel(lin, (q - d) / size, 0), B.SampleLevel(lin, (q + d) / size, 0)); all += w;\n"
 "  }\n"
-"  return s / 9;\n"
+"  return s / all;\n"
 "}\n"
 
 "[numthreads(8,8,1)] void pick(uint3 id : SV_DispatchThreadID) {\n"
 "  if(any(id.xy >= (uint2)size)) return;\n"
 "  float2 p = id.xy + 0.5;\n"
 "  float2 at = p / 4 - 0.5; int2 b = int2(floor(at)); int2 last = int2(grid) - 1;\n"
-"  float2 best = 0; float e = near_fit(p, 0) * 0.8 - 0.002;\n"
-"  [unroll] for(int y = -1; y <= 2; y++) [unroll] for(int x = -1; x <= 2; x++) {\n"
+"  float2 best = 0; float e = near_fit(p, 0) * 0.95;\n"
+"  [loop] for(int y = -1; y <= 2; y++) [loop] for(int x = -1; x <= 2; x++) {\n"
 "    float2 d = F[clamp(b + int2(x, y), 0, last)].xy / 2;\n"
 "    float2 far = abs(at - (b + int2(x, y)));\n"
 "    float r = near_fit(p, d) + 0.004 * max(far.x, far.y);\n"
 "    if(r < e) { e = r; best = d; }\n"
 "  }\n"
-"  O4[id.xy] = float4(best * 2, e, 0);\n"
+"  O4[id.xy] = float4(best * 2, max(e, 0), 0);\n"
+"}\n"
+
+// A pixel whose motion is unlike all those around it is a speck in the picture: it joins them, unless its
+// own motion fits much better
+"[numthreads(8,8,1)] void tidy(uint3 id : SV_DispatchThreadID) {\n"
+"  if(any(id.xy >= (uint2)size)) return;\n"
+"  float4 v[13]; int n = 0; int2 last = int2(size) - 1;\n"
+"  for(int y = -2; y <= 2; y++) for(int x = -2; x <= 2; x++) if(abs(x) + abs(y) <= 2) v[n++] = F[clamp(int2(id.xy) + int2(x, y), 0, last)];\n"
+"  float4 best = v[6]; float least = 1e9;\n"
+"  [loop] for(int i = 0; i < 13; i++) {\n"
+"    float sum = i == 6 ? -2 : 0;\n"
+"    [loop] for(int j = 0; j < 13; j++) sum += min(length(v[i].xy - v[j].xy), 6) / (1 + v[j].z * 20);\n"
+"    if(sum < least) { least = sum; best = v[i]; }\n"
+"  }\n"
+"  O4[id.xy] = best;\n"
 "}\n"
 
 // Neighbouring half-size pixels with nearly the same motion blend, others keep an edge between them
@@ -138,24 +170,48 @@ static const char fg_hlsl[] =
 
 "bool cut() { float4 s = S[uint2(0, 0)]; return s.x > 0.05 && s.y > 0.4; }\n"
 
+// Catmull-Rom: plain blending between pixels softens a moved picture, and every second one being softer
+// shows as a flicker in fine detail
+"float sharp(Texture2D<float2> t, float2 uv) {\n"
+"  float2 at = uv * full - 0.5, b = floor(at), f = at - b;\n"
+"  float2 w0 = f * (-0.5 + f * (1 - 0.5 * f)), w1 = 1 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2;\n"
+"  float2 p0 = (b - 0.5) / full, p12 = (b + 0.5 + w2 / w12) / full, p3 = (b + 2.5) / full;\n"
+"  float c = t.SampleLevel(lin, p12, 0).x, l = t.SampleLevel(lin, float2(p0.x, p12.y), 0).x, r = t.SampleLevel(lin, float2(p3.x, p12.y), 0).x;\n"
+"  float u = t.SampleLevel(lin, float2(p12.x, p0.y), 0).x, d = t.SampleLevel(lin, float2(p12.x, p3.y), 0).x;\n"
+"  float wc = w12.x * w12.y, wl = w0.x * w12.y, wr = w3.x * w12.y, wu = w12.x * w0.y, wd = w12.x * w3.y;\n"
+"  return saturate((c * wc + l * wl + r * wr + u * wu + d * wd) / (wc + wl + wr + wu + wd));\n"
+"}\n"
+
+// The score and other writing lies over a picture that moves: what is the same in both pictures, and stands
+// out from what is beside it, stays where it is
+"float still(int2 p) {\n"
+"  int2 last = int2(full) - 1; float lo = 1, hi = 0, off = 0;\n"
+"  [unroll] for(int y = -1; y <= 1; y++) [unroll] for(int x = -1; x <= 1; x++) {\n"
+"    int2 q = clamp(p + int2(x, y), 0, last); float a = A[q].x, b = B[q].x;\n"
+"    lo = min(lo, a); hi = max(hi, a); off += abs(a - b) * (x || y ? 1 : 3);\n"
+"  }\n"
+"  return saturate((hi - lo) * 4 - 0.3) * saturate(1.6 - off / 11 / max(0.02, (hi - lo) * 0.12));\n"
+"}\n"
+
 "[numthreads(8,8,1)] void make_y(uint3 id : SV_DispatchThreadID) {\n"
 "  if(any(id.xy >= (uint2)full)) return;\n"
 "  float2 p = id.xy + 0.5; float e; float2 d = motion(p, e); if(cut()) d = 0;\n"
 "  float2 a = (p - d) / full, b = (p + d) / full, w = share(a, b);\n"
-"  float ya = A.SampleLevel(lin, a, 0), yb = B.SampleLevel(lin, b, 0);\n"
-"  O1[id.xy] = cut() ? ya : ya * w.x + yb * w.y;\n"
+"  float ya = sharp(A, a), yb = sharp(B, b), a0 = A[id.xy].x, b0 = B[id.xy].x;\n"
+"  O1[id.xy] = cut() ? a0 : lerp(ya * w.x + yb * w.y, (a0 + b0) * 0.5, still(id.xy));\n"
 "}\n"
 
 "[numthreads(8,8,1)] void make_uv(uint3 id : SV_DispatchThreadID) {\n"
 "  if(any(id.xy >= (uint2)(full / 2))) return;\n"
 "  float2 p = (id.xy + 0.5) * 2; float e; float2 d = motion(p, e); if(cut()) d = 0;\n"
 "  float2 a = (p - d) / full, b = (p + d) / full, w = share(a, b);\n"
-"  float2 ca = AC.SampleLevel(lin, a, 0), cb = BC.SampleLevel(lin, b, 0);\n"
-"  O2[id.xy] = cut() ? ca : ca * w.x + cb * w.y;\n"
+"  float2 ca = AC.SampleLevel(lin, a, 0), cb = BC.SampleLevel(lin, b, 0), a0 = AC[id.xy], b0 = BC[id.xy];\n"
+"  int2 q = id.xy * 2; float s = max(max(still(q), still(q + 1)), max(still(q + int2(1, 0)), still(q + int2(0, 1))));\n"
+"  O2[id.xy] = cut() ? a0 : lerp(ca * w.x + cb * w.y, (a0 + b0) * 0.5, s);\n"
 "}\n";
 
-enum { FG_DOWN, FG_SEARCH, FG_SMOOTH, FG_WHOLE, FG_PICK, FG_MAKE_Y, FG_MAKE_UV, FG_SHADERS };
-static const char *const fg_entry[FG_SHADERS] = { "down", "search", "smooth", "whole", "pick", "make_y", "make_uv" };
+enum { FG_DOWN, FG_SHAPE, FG_SEARCH, FG_AGREE, FG_WHOLE, FG_PICK, FG_TIDY, FG_MAKE_Y, FG_MAKE_UV, FG_SHADERS };
+static const char *const fg_entry[FG_SHADERS] = { "down", "shape", "search", "agree", "whole", "pick", "tidy", "make_y", "make_uv" };
 
 typedef struct {
 	ID3D11Texture2D *tex;
@@ -164,7 +220,7 @@ typedef struct {
 } FgTex;
 
 typedef struct {
-	FgTex nv12, small[FG_LEVELS];
+	FgTex nv12, small[FG_LEVELS], shape[FG_LEVELS];
 } FgPicture;
 
 typedef struct {
@@ -178,13 +234,14 @@ typedef struct {
 	ID3D11SamplerState *linear;
 	ID3D11Buffer *params;
 	FgPicture pic[2];
-	FgTex field[FG_LEVELS][2], fit, picked, made;
+	FgTex field[FG_LEVELS][2], fit, picked, tidied, made; // field[l][1] keeps the motion of the pair before
 	int w, h, cur, have; // pic[cur] is the newer picture, and `have` of them are filled
 	// How long the card takes, read back a few pictures later so nothing waits for it
 	ID3D11Query *q_disjoint, *q_start, *q_end;
 	bool timing;
 	double gpu_ms; // running average, 0 until known
 	int made_n;
+	bool light; // for slower graphics cards: about half the work, a little less exact
 	char error[160];
 } FrameGen;
 
@@ -207,11 +264,13 @@ static void fg_pictures_free(FrameGen *f)
 		for(int l = 0; l < FG_LEVELS; l++)
 		{
 			fg_tex_free(&f->pic[i].small[l]);
+			fg_tex_free(&f->pic[i].shape[l]);
 			fg_tex_free(&f->field[l][i]);
 		}
 	}
 	fg_tex_free(&f->fit);
 	fg_tex_free(&f->picked);
+	fg_tex_free(&f->tidied);
 	fg_tex_free(&f->made);
 	f->w = f->h = f->have = 0;
 }
@@ -255,6 +314,28 @@ static ID3DBlob *gpu_compile(const char *source, size_t size, const char *entry,
 	return code;
 }
 
+// Compiling takes about a second, so it's done once, away from the thread that draws and without the
+// decoder's lock. framegen_open waits for it, so ask framegen_ready first.
+static ID3DBlob *fg_code[FG_SHADERS];
+static char fg_code_error[160];
+static HANDLE fg_compiler;
+
+static DWORD WINAPI fg_compile_main(void *arg)
+{
+	(void)arg;
+	for(int i = 0; i < FG_SHADERS; i++)
+		if(!(fg_code[i] = gpu_compile(fg_hlsl, sizeof(fg_hlsl) - 1, fg_entry[i], "cs_5_0", fg_code_error, sizeof(fg_code_error))))
+			break;
+	return 0;
+}
+
+static bool framegen_ready(void)
+{
+	if(!fg_compiler)
+		fg_compiler = CreateThread(NULL, 0, fg_compile_main, NULL, 0, NULL);
+	return !fg_compiler || WaitForSingleObject(fg_compiler, 0) == WAIT_OBJECT_0;
+}
+
 static bool framegen_open(FrameGen *f, ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
 	memset(f, 0, sizeof(*f));
@@ -265,12 +346,18 @@ static bool framegen_open(FrameGen *f, ID3D11Device *dev, ID3D11DeviceContext *c
 		snprintf(f->error, sizeof(f->error), "the graphics card is older than DirectX 11");
 		return false;
 	}
+	framegen_ready();
+	if(fg_compiler)
+		WaitForSingleObject(fg_compiler, INFINITE);
+	else
+		fg_compile_main(NULL);
 	for(int i = 0; i < FG_SHADERS; i++)
 	{
-		ID3DBlob *code = gpu_compile(fg_hlsl, sizeof(fg_hlsl) - 1, fg_entry[i], "cs_5_0", f->error, sizeof(f->error));
-		if(code && FAILED(ID3D11Device_CreateComputeShader(dev, ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), NULL, &f->cs[i])))
+		ID3DBlob *code = fg_code[i];
+		if(!code)
+			snprintf(f->error, sizeof(f->error), "%s", fg_code_error);
+		else if(FAILED(ID3D11Device_CreateComputeShader(dev, ID3D10Blob_GetBufferPointer(code), ID3D10Blob_GetBufferSize(code), NULL, &f->cs[i])))
 			snprintf(f->error, sizeof(f->error), "the graphics card refused shader %s", fg_entry[i]);
-		FG_RELEASE(code);
 		if(!f->cs[i])
 		{
 			framegen_close(f);
@@ -322,12 +409,14 @@ static bool fg_pictures(FrameGen *f, int w, int h)
 	f->w = w;
 	f->h = h;
 	bool ok = fg_tex(f, &f->fit, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, true) && fg_tex(f, &f->made, w, h, DXGI_FORMAT_NV12, true)
-		&& fg_tex(f, &f->picked, fg_level_w(f, 0), fg_level_h(f, 0), DXGI_FORMAT_R16G16B16A16_FLOAT, true);
+		&& fg_tex(f, &f->picked, fg_level_w(f, 0), fg_level_h(f, 0), DXGI_FORMAT_R16G16B16A16_FLOAT, true)
+		&& fg_tex(f, &f->tidied, fg_level_w(f, 0), fg_level_h(f, 0), DXGI_FORMAT_R16G16B16A16_FLOAT, true);
 	for(int i = 0; i < 2 && ok; i++)
 	{
 		ok = fg_tex(f, &f->pic[i].nv12, w, h, DXGI_FORMAT_NV12, false);
 		for(int l = 0; l < FG_LEVELS && ok; l++)
 			ok = fg_tex(f, &f->pic[i].small[l], fg_level_w(f, l), fg_level_h(f, l), DXGI_FORMAT_R8_UNORM, true)
+				&& fg_tex(f, &f->pic[i].shape[l], fg_level_w(f, l), fg_level_h(f, l), DXGI_FORMAT_R8G8_UNORM, true)
 				&& fg_tex(f, &f->field[l][i], fg_grid(fg_level_w(f, l)), fg_grid(fg_level_h(f, l)), DXGI_FORMAT_R16G16B16A16_FLOAT, true);
 	}
 	if(!ok)
@@ -380,6 +469,8 @@ static bool framegen_push(FrameGen *f, ID3D11Texture2D *tex, UINT slice, int w, 
 		FgParams k = { .size = { (float)lw, (float)lh } };
 		ID3D11ShaderResourceView *in[6] = { l ? p->small[l - 1].in : p->nv12.in };
 		fg_run(f, FG_DOWN, &k, in, p->small[l].out, NULL, NULL, lw, lh, 8);
+		ID3D11ShaderResourceView *small[6] = { p->small[l].in };
+		fg_run(f, FG_SHAPE, &k, small, NULL, p->shape[l].out, NULL, lw, lh, 8);
 	}
 	if(f->have < 2)
 		f->have++;
@@ -425,20 +516,27 @@ static ID3D11Texture2D *framegen_make(FrameGen *f)
 		int lw = fg_level_w(f, l), lh = fg_level_h(f, l), gw = fg_grid(lw), gh = fg_grid(lh);
 		bool top = l == FG_LEVELS - 1;
 		FgParams k = { { (float)lw, (float)lh }, { (float)gw, (float)gh }, (float)(2 << l), top, { (float)f->w, (float)f->h } };
-		ID3D11ShaderResourceView *in[6] = { a->small[l].in, b->small[l].in, top ? NULL : f->field[l + 1][1].in };
+		// field[l][1] still holds the last pair's motion here, which is a good first guess for this one's
+		ID3D11ShaderResourceView *in[6] = { a->shape[l].in, b->shape[l].in, top ? NULL : f->field[l + 1][1].in, f->field[l][1].in };
 		fg_run(f, FG_SEARCH, &k, in, NULL, NULL, f->field[l][0].out, gw, gh, 4);
 		ID3D11ShaderResourceView *raw[6] = { NULL, NULL, f->field[l][0].in };
-		fg_run(f, FG_SMOOTH, &k, raw, NULL, NULL, f->field[l][1].out, gw, gh, 8);
 		if(l == 1)
 			fg_run(f, FG_WHOLE, &k, raw, NULL, NULL, f->fit.out, 1, 1, 1);
+		for(int pass = 0; pass < (f->light ? 1 : 5); pass++)
+		{
+			ID3D11ShaderResourceView *from[6] = { a->shape[l].in, b->shape[l].in, f->field[l][pass & 1].in };
+			fg_run(f, FG_AGREE, &k, from, NULL, NULL, f->field[l][~pass & 1].out, gw, gh, 4);
+		}
 	}
 	int hw = fg_level_w(f, 0), hh = fg_level_h(f, 0);
 	FgParams k = { { (float)hw, (float)hh }, { (float)fg_grid(hw), (float)fg_grid(hh) }, 2, 0, { (float)f->w, (float)f->h } };
-	ID3D11ShaderResourceView *in[6] = { a->small[0].in, b->small[0].in, f->field[0][1].in };
+	ID3D11ShaderResourceView *in[6] = { a->shape[0].in, b->shape[0].in, f->field[0][1].in };
 	fg_run(f, FG_PICK, &k, in, NULL, NULL, f->picked.out, hw, hh, 8);
-	ID3D11ShaderResourceView *y[6] = { a->nv12.in, b->nv12.in, f->picked.in, f->fit.in };
+	ID3D11ShaderResourceView *rough[6] = { NULL, NULL, f->picked.in };
+	fg_run(f, FG_TIDY, &k, rough, NULL, NULL, f->tidied.out, hw, hh, 8);
+	ID3D11ShaderResourceView *y[6] = { a->nv12.in, b->nv12.in, f->tidied.in, f->fit.in };
 	fg_run(f, FG_MAKE_Y, &k, y, f->made.out, NULL, NULL, f->w, f->h, 8);
-	ID3D11ShaderResourceView *uv[6] = { NULL, NULL, f->picked.in, f->fit.in, a->nv12.in_uv, b->nv12.in_uv };
+	ID3D11ShaderResourceView *uv[6] = { a->nv12.in, b->nv12.in, f->tidied.in, f->fit.in, a->nv12.in_uv, b->nv12.in_uv };
 	fg_run(f, FG_MAKE_UV, &k, uv, NULL, f->made.out_uv, NULL, f->w / 2, f->h / 2, 8);
 	if(time)
 	{
