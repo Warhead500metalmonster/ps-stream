@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "2.0.0"
+#define APP_VERSION "2.1.0"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -85,6 +85,7 @@
 #define SWEEP_FAST_PER_ROUND 8
 #define SWEEP_GAP_MS 10
 #define PROBE_TIMEOUT_MS 800
+#define PROBE_AGAIN_MS 400
 #define PROBE_LONG_TIMEOUT_MS 3000
 #define PROBES_PER_LONG_WAIT 5
 #define WAKE_REPEAT_MS 30000
@@ -198,7 +199,7 @@
 
 enum {
 	ID_HOST = 100, ID_ACCOUNT, ID_PIN,
-	HOTKEY_AUDIO = 1, HOTKEY_VIDEO, HOTKEY_MUTE,
+	HOTKEY_AUDIO = 1, HOTKEY_VIDEO, HOTKEY_MUTE, HOTKEY_MINI,
 	WM_APP_STATUS = WM_APP + 1, WM_APP_VIDEO_CLOSED, WM_APP_PAIRED, WM_APP_ALL_OFF, WM_APP_TEST_SHOT, WM_APP_LOGIN, WM_APP_TRAY, WM_APP_HOST_CHANGED
 };
 
@@ -231,7 +232,7 @@ typedef struct {
 	int pad_dead; // percent of a stick's way around its middle that counts as let go
 	int pad_triggers; // the DualSense's adaptive triggers follow the game
 	int touch_swipe; // fingers count on the touchpad without pressing it
-	int hotkey_audio, hotkey_video, hotkey_mute; // HKM_GETHOTKEY format
+	int hotkey_audio, hotkey_video, hotkey_mute, hotkey_mini; // HKM_GETHOTKEY format
 	char device[256]; // empty is the system default
 } Settings;
 
@@ -371,6 +372,7 @@ static struct {
 	HANDLE video_thread, video_ready;
 	volatile LONG video_stop, frame_pending;
 	volatile LONG frames_fed; // complete frames handed to the decoder
+	volatile LONG mini; // the video window is asked to be the small one that stays on top
 } g;
 
 static int S(int v) { return MulDiv(v, g.dpi, 96); }
@@ -1735,6 +1737,11 @@ static void gpu_shot(GpuView *v, const char *path)
 }
 #endif
 
+#define MINI_W 400
+#define MINI_MIN_W 200
+#define MINI_EDGE 7
+#define MINI_MARGIN 16
+
 // While the video window is dragged bigger or smaller, its inside keeps the picture's shape, so the
 // picture fills it with no bars at the sides or top and bottom. Maximizing or snapping can still give
 // it another shape; F11 fills the screen.
@@ -1742,6 +1749,28 @@ static LRESULT CALLBACK video_sizing_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM
 {
 	(void)id;
 	const SIZE *pic = (const SIZE *)ref;
+	if(g.mini && msg == WM_NCHITTEST)
+	{
+		// No title bar to take hold of, so the picture itself moves the window and its edges size it
+		RECT r;
+		GetWindowRect(hwnd, &r);
+		int x = (short)LOWORD(lp), y = (short)HIWORD(lp), edge = S(MINI_EDGE);
+		bool left = x < r.left + edge, right = x >= r.right - edge, top = y < r.top + edge, bottom = y >= r.bottom - edge;
+		return top ? (left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP) : bottom ? (left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM)
+			: left ? HTLEFT : right ? HTRIGHT : HTCAPTION;
+	}
+	if(g.mini && msg == WM_NCLBUTTONDBLCLK)
+	{
+		g.mini = 0;
+		PostMessageW(g.hwnd, WM_APP_STATUS, 0, 0);
+		return 0;
+	}
+	if(g.mini && msg == WM_GETMINMAXINFO)
+	{
+		LRESULT res = DefSubclassProc(hwnd, msg, wp, lp);
+		((MINMAXINFO *)lp)->ptMinTrackSize = (POINT){ S(MINI_MIN_W), S(MINI_MIN_W) * 9 / 16 };
+		return res;
+	}
 	if(msg == WM_SIZING && pic->cx > 0 && pic->cy > 0)
 	{
 		RECT *r = (RECT *)lp, win, client;
@@ -1831,6 +1860,51 @@ static void video_shape_set(SDL_Window *window, SIZE *shape, int w, int h)
 	if(abs(want - win_h) > 1)
 		SDL_SetWindowSize(window, win_w, want);
 	video_fit_screen(window, w, h);
+}
+
+// The mini window: no frame, above everything else, in a corner. Its own place and size are remembered
+// apart from the normal window's. `normal` is where that one was. Nothing here takes the focus from what
+// the user is doing in another program.
+static void mini_place_save(HWND hwnd)
+{
+	RECT r;
+	if(!GetWindowRect(hwnd, &r))
+		return;
+	config_set_int("mini_x", r.left);
+	config_set_int("mini_y", r.top);
+	config_set_int("mini_w", r.right - r.left);
+}
+
+static void mini_set(SDL_Window *window, HWND hwnd, const SIZE *pic, bool on, RECT *normal)
+{
+	HWND layer = on ? HWND_TOPMOST : HWND_NOTOPMOST;
+#ifdef PSSTREAM_TEST
+	layer = HWND_BOTTOM; // never above what the user is doing
+#endif
+	if(!on)
+	{
+		mini_place_save(hwnd);
+		SDL_SetWindowBordered(window, SDL_TRUE);
+		SetWindowPos(hwnd, layer, normal->left, normal->top, normal->right - normal->left, normal->bottom - normal->top, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+		return;
+	}
+	GetWindowRect(hwnd, normal);
+	MONITORINFO mi = { sizeof(mi) };
+	GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+	int w = config_int("mini_w", S(MINI_W), S(MINI_MIN_W), 16384);
+	if(w > (mi.rcWork.right - mi.rcWork.left) / 2)
+		w = (mi.rcWork.right - mi.rcWork.left) / 2;
+	int h = MulDiv(w, pic->cy, pic->cx);
+	int x = config_int("mini_x", 99999, -32768, 32767), y = config_int("mini_y", 99999, -32768, 32767);
+	// Its middle has to be on a screen, or it was left on one that's gone
+	POINT middle = { x + w / 2, y + h / 2 };
+	if(x == 99999 || y == 99999 || !MonitorFromPoint(middle, MONITOR_DEFAULTTONULL))
+	{
+		x = mi.rcWork.right - w - S(MINI_MARGIN);
+		y = mi.rcWork.bottom - h - S(MINI_MARGIN);
+	}
+	SDL_SetWindowBordered(window, SDL_FALSE);
+	SetWindowPos(hwnd, layer, x, y, w, h, SWP_NOACTIVATE | SWP_FRAMECHANGED);
 }
 
 static double now_ms(void)
@@ -1937,7 +2011,8 @@ static DWORD WINAPI video_thread_main(void *arg)
 	double stat_pull = 0, stat_copy = 0, stat_upload = 0, stat_present = 0, stat_start = now_ms();
 	int stat_frames = 0, stat_lost = 0, stat_windows = 0;
 	double stat_loss = 0; // highest packet loss chiaki measured in this window, which it reports to the PS5
-	bool fullscreen = false;
+	bool fullscreen = false, mini = false;
+	RECT normal_place = { 0 }; // of the window before it became the mini one
 	LONG pictures = 0, stall_fed = g.frames_fed, stall_pictures = 0, stall_asks = 0;
 	double stall_since = now_ms(), stall_asked_at = 0;
 	double damaged_since = 0; // when pictures built on a lost frame started coming, 0 while they're whole
@@ -2011,6 +2086,18 @@ static DWORD WINAPI video_thread_main(void *arg)
 				SDL_HideWindow(window);
 			CHIAKI_LOGI(&g.log, "Video window %s", show_window ? "shown" : "hidden");
 		}
+		if(video_hwnd && (g.mini != 0) != mini)
+		{
+			if(fullscreen)
+				SDL_SetWindowFullscreen(window, 0);
+			else if(!mini && (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED))
+				SDL_RestoreWindow(window);
+			fullscreen = false;
+			mini = !mini;
+			mini_set(window, video_hwnd, &pic_shape, mini, &normal_place);
+			CHIAKI_LOGI(&g.log, "Mini window %s", mini ? "on" : "off");
+			dirty = true;
+		}
 		Settings look = settings_get();
 		if(on_gpu && (gpu.upscale != look.upscale || gpu.sharpen != look.sharpen || gpu.vivid != look.vivid))
 		{
@@ -2068,6 +2155,13 @@ static DWORD WINAPI video_thread_main(void *arg)
 			{
 				if(e.type == SDL_QUIT)
 					PostMessageW(g.hwnd, WM_APP_VIDEO_CLOSED, 0, 0);
+				else if(e.type == SDL_KEYDOWN && !e.key.repeat && mini && (e.key.keysym.sym == SDLK_F11 || e.key.keysym.sym == SDLK_ESCAPE))
+				{
+					g.mini = 0;
+					PostMessageW(g.hwnd, WM_APP_STATUS, 0, 0);
+				}
+				else if(e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_MAXIMIZED && mini)
+					SDL_RestoreWindow(window); // Win+Up and the like
 				else if(e.type == SDL_WINDOWEVENT && e.window.event == SDL_WINDOWEVENT_MAXIMIZED && !fullscreen)
 				{
 					// A maximized window is never 16:9 with the taskbar and title bar taking room, so the
@@ -2427,6 +2521,12 @@ static DWORD WINAPI video_thread_main(void *arg)
 		SDL_DestroyRenderer(renderer);
 	if(window)
 	{
+		// Leaves the normal window's place to be saved below. g.mini stays, so a new connection comes back small.
+		if(mini)
+		{
+			SDL_HideWindow(window);
+			mini_set(window, video_hwnd, &pic_shape, false, &normal_place);
+		}
 		if(!fullscreen && !(SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED))
 		{
 			SDL_GetWindowPosition(window, &win_x, &win_y);
@@ -4143,6 +4243,7 @@ static DWORD WINAPI worker_main(void *arg)
 	LONG hidden_base_drops = 0;
 	int probes = 0, wake_tries = 0;
 	bool may_wake = true, id_checked = false;
+	bool unanswered = false; // the port opened last time, but the request to it got no answer
 	CloseHandle(CreateThread(NULL, 0, network_watch_main, NULL, 0, NULL));
 	CloseHandle(CreateThread(NULL, 0, modem_ping_main, NULL, 0, NULL));
 	while(true)
@@ -4303,6 +4404,7 @@ static DWORD WINAPI worker_main(void *arg)
 					}
 					if(!was_connected)
 						fails++;
+					unanswered = !was_connected && reason == CHIAKI_QUIT_REASON_SESSION_REQUEST_UNKNOWN;
 					if(!trying_since)
 						trying_since = GetTickCount();
 					// Right after startup the network needs a moment, so keep trying quickly and quietly
@@ -4412,6 +4514,13 @@ static DWORD WINAPI worker_main(void *arg)
 					}
 					if(probes % 30 == 1)
 						CHIAKI_LOGI(&g.log, "PS5 check %d: port closed, search %s", probes, !answered ? "no answer" : standby ? "rest mode" : "on");
+				}
+				// A PS5 waking up opens the port, says nothing on it and drops off the network again. Each try at
+				// that moment waited its full 5 s: on 2026-12-23 two of them put 25 s before the game.
+				if(open && unanswered)
+				{
+					Sleep(PROBE_AGAIN_MS);
+					open = ps5_port_open(host, PROBE_LONG_TIMEOUT_MS);
 				}
 				// Starting a session connects to this same port, so with it closed there's no point
 				if(!open)
@@ -4731,6 +4840,7 @@ static void config_load(void)
 	s->hotkey_audio = hotkey_load("hotkey_audio", MAKEWORD(VK_F9, HOTKEYF_CONTROL | HOTKEYF_ALT));
 	s->hotkey_video = hotkey_load("hotkey_video", MAKEWORD(VK_F10, HOTKEYF_CONTROL | HOTKEYF_ALT));
 	s->hotkey_mute = hotkey_load("hotkey_mute", MAKEWORD(VK_F8, HOTKEYF_CONTROL | HOTKEYF_ALT));
+	s->hotkey_mini = hotkey_load("hotkey_mini", MAKEWORD(VK_F11, HOTKEYF_CONTROL | HOTKEYF_ALT));
 	char device_hex[sizeof(s->device) * 2 + 1];
 	config_read(L"settings", "device_hex", device_hex, sizeof(device_hex));
 	size_t device_len = strlen(device_hex) / 2;
@@ -4769,6 +4879,7 @@ static void config_save_settings(const Settings *s)
 	config_set_int("hotkey_audio", s->hotkey_audio);
 	config_set_int("hotkey_video", s->hotkey_video);
 	config_set_int("hotkey_mute", s->hotkey_mute);
+	config_set_int("hotkey_mini", s->hotkey_mini);
 	// Device names can hold any language, and an old INI file only stores its own code page
 	char device_hex[sizeof(s->device) * 2 + 1];
 	hex_encode((const uint8_t *)s->device, strlen(s->device), device_hex);

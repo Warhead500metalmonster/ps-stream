@@ -35,6 +35,7 @@
 // The PC downloading this much on top of the stream, with the PC to modem link weak too, is what made
 // the sound break up on 2026-12-12: 16 to 20 Mbps down on the PC's 2.4 GHz Wi-Fi, ping to the modem
 // up to 295 ms, for a stream of 0.9 Mbps
+#define PC_UPLOAD_BUSY_MBPS 2.5
 #define PC_DOWNLOAD_BUSY_MBPS 8
 // The PC's leg counts as fine at most this many lost pings in 30 and no reply slower than this
 #define MODEM_OK_LOST 2
@@ -82,8 +83,8 @@
 #define GRAPH_SECONDS 120
 
 enum { UI_NONE, UI_NAV0, UI_NAV1, UI_NAV2, UI_NAV3, UI_AUDIO, UI_VIDEO, UI_MUTE, UI_LOWER, UI_HK_MUTE, UI_DETAILS, UI_ADVANCED, UI_SIMPLE, UI_APPLY, UI_FIND, UI_LOGIN, UI_ACCOUNT_CLEAR, UI_PAIR, UI_REPAIR,
-	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_SWIPE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_UPSCALE3, UI_SHARPEN, UI_VIVID, UI_AUTO_QUALITY, UI_PAD_RUMBLE, UI_PAD_DEAD, UI_PAD_TRIGGERS, UI_PAD_SHAKE, UI_PAD_STIFF, UI_DRIFT, UI_DRIFT_CLEAR, UI_FIX, UI_FIX_GO, UI_FIX_NO, UI_FIX_OLD, UI_IDS,
-	UI_PRESET0 = 80, UI_RES0 = 88, UI_FPS0 = 94, UI_CODEC0 = 98, UI_LANG0 = 102, UI_FG0 = 108, UI_MAX = 116 };
+	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_SWIPE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_UPSCALE3, UI_SHARPEN, UI_VIVID, UI_AUTO_QUALITY, UI_PAD_RUMBLE, UI_PAD_DEAD, UI_PAD_TRIGGERS, UI_PAD_SHAKE, UI_PAD_STIFF, UI_DRIFT, UI_DRIFT_CLEAR, UI_FIX, UI_FIX_GO, UI_FIX_NO, UI_FIX_OLD, UI_MINI, UI_HK_MINI, UI_IDS,
+	UI_PRESET0 = 84, UI_RES0 = 92, UI_FPS0 = 98, UI_CODEC0 = 102, UI_LANG0 = 106, UI_FG0 = 112, UI_MAX = 120 };
 // Two widgets with one number pull the same animation both ways, and both stop halfway
 _Static_assert(UI_IDS <= UI_PRESET0, "the widget numbers run into the presets");
 
@@ -519,6 +520,7 @@ static bool hotkeys_register(const Settings *s)
 	UnregisterHotKey(g.hwnd, HOTKEY_AUDIO);
 	UnregisterHotKey(g.hwnd, HOTKEY_VIDEO);
 	UnregisterHotKey(g.hwnd, HOTKEY_MUTE);
+	UnregisterHotKey(g.hwnd, HOTKEY_MINI);
 	bool ok = true;
 	if(LOBYTE(s->hotkey_audio))
 		ok = RegisterHotKey(g.hwnd, HOTKEY_AUDIO, hotkey_mods(s->hotkey_audio), LOBYTE(s->hotkey_audio)) && ok;
@@ -526,6 +528,8 @@ static bool hotkeys_register(const Settings *s)
 		ok = RegisterHotKey(g.hwnd, HOTKEY_VIDEO, hotkey_mods(s->hotkey_video), LOBYTE(s->hotkey_video)) && ok;
 	if(LOBYTE(s->hotkey_mute))
 		ok = RegisterHotKey(g.hwnd, HOTKEY_MUTE, hotkey_mods(s->hotkey_mute), LOBYTE(s->hotkey_mute)) && ok;
+	if(LOBYTE(s->hotkey_mini))
+		ok = RegisterHotKey(g.hwnd, HOTKEY_MINI, hotkey_mods(s->hotkey_mini), LOBYTE(s->hotkey_mini)) && ok;
 	return ok;
 }
 
@@ -610,6 +614,24 @@ static void mute_toggle(void)
 {
 	g.muted = !g.muted;
 	set_status(g.muted ? L"Ses kısıldı. Bağlantı açık, açınca hemen geri gelir" : L"Ses geri açıldı");
+}
+
+// The small picture in a corner. Without video there's nothing to make small, so it turns that on too.
+static void mini_toggle(void)
+{
+	if(!g.want_video)
+	{
+		toggle(UI_VIDEO);
+		if(!g.want_video)
+			return; // not paired yet
+		g.mini = 1;
+	}
+	else
+		g.mini = !g.mini;
+	if(g.mini && g.connected)
+		set_status(L"Mini pencere açık. Sürükleyip taşı, çift tıklayınca eski haline döner");
+	else if(g.connected)
+		set_status(L"Bağlandı. Görüntü açık");
 }
 
 #define PAD_CHECK_MS 2000
@@ -880,7 +902,14 @@ static void page_play(void)
 	bitrate_text(rate, 32, s.kbps);
 	swprintf(info, 128, L"%dp  ·  %d FPS  ·  %ls  ·  %ls", resolutions[s.res].height, s.fps, rate, s.h265 ? L"H.265" : L"H.264");
 	card_info(vx + 22, row1, cw - 44, info, COLOR(95, 0, 0, 0));
-	text(L"Discord'da \"Steadcast - Görüntü\" penceresini seç", ui.small, vx + 36, row2, cw - 60, 28, WHITE(185), 0, 1);
+	text(L"Discord'da \"Steadcast - Görüntü\" penceresini seç", ui.small, vx + 36, row2, cw - 60 - (g.want_video ? 134 : 0), 28, WHITE(185), 0, 1);
+	if(g.want_video)
+	{
+		if(chip(UI_MINI, L"Mini pencere", vx + cw - 152, row2 - 1, 130, 30, g.mini != 0))
+			mini_toggle();
+		if(mouse_in(vx + cw - 152, row2 - 1, 130, 30))
+			ui.tip = L"Görüntü köşede küçük durur ve diğer pencerelerin üstünde kalır. Discord'da yayınlıyorsan orada da küçülür.";
+	}
 
 	// None of these reconnect, as they only change what this PC does with the picture
 	bool rtx = g.gpu_vendor == VENDOR_NVIDIA, look_changed = false;
@@ -1078,7 +1107,7 @@ static bool settings_dirty(const Settings *a, const Settings *b)
 		|| a->framegen != b->framegen || a->upscale != b->upscale || a->ao_kbps != b->ao_kbps || a->loss_pct != b->loss_pct
 		|| a->wifi_opt != b->wifi_opt || a->autostart_audio != b->autostart_audio
 		|| a->win_start != b->win_start || a->tray != b->tray || a->auto_wake != b->auto_wake || a->gamepad != b->gamepad || a->touch_swipe != b->touch_swipe || a->pad_triggers != b->pad_triggers
-		|| a->reconnect != b->reconnect || a->hotkey_audio != b->hotkey_audio || a->hotkey_video != b->hotkey_video || a->hotkey_mute != b->hotkey_mute
+		|| a->reconnect != b->reconnect || a->hotkey_audio != b->hotkey_audio || a->hotkey_video != b->hotkey_video || a->hotkey_mute != b->hotkey_mute || a->hotkey_mini != b->hotkey_mini
 		|| strcmp(a->device, b->device) != 0;
 }
 
@@ -1308,21 +1337,21 @@ static void page_settings(void)
 	y += 46;
 	heading(L"KISAYOLLAR", x, y);
 	y += 28;
-	for(int i = 0; i < 3; i++)
+	for(int i = 0; i < 4; i++)
 	{
-		static const int ids[] = { UI_HK_AUDIO, UI_HK_VIDEO, UI_HK_MUTE };
-		static const wchar_t *const labels[] = { L"Ses", L"Görüntü", L"Sesi kıs" };
+		static const int ids[] = { UI_HK_AUDIO, UI_HK_VIDEO, UI_HK_MUTE, UI_HK_MINI };
+		static const wchar_t *const labels[] = { L"Ses", L"Görüntü", L"Sesi kıs", L"Mini pencere" };
 		int id = ids[i];
 		row_label(labels[i], L"Tıkla, sonra tuş kombinasyonuna bas. Esc iptal eder, Delete kaldırır.", x, y, pw - 40);
-		hotkey_name(i == 0 ? d->hotkey_audio : i == 1 ? d->hotkey_video : d->hotkey_mute, t, 64);
-		if(chip(id, ui.capturing == id ? L"Tuşa bas..." : t, cx, y, cw, 30, ui.capturing == id))
+		hotkey_name(i == 0 ? d->hotkey_audio : i == 1 ? d->hotkey_video : i == 2 ? d->hotkey_mute : d->hotkey_mini, t, 64);
+		if(chip(id, ui.capturing == id ? L"Tuşa bas..." : t, cx, y, cw, 28, ui.capturing == id))
 		{
 			ui.capturing = id;
 			SetFocus(g.hwnd);
 		}
-		y += 36;
+		y += 32;
 	}
-	y += 8;
+	y += 4;
 	swprintf(t, 64, L"Steadcast v%hs", APP_VERSION);
 	text(t, ui.semi, x, y, 150, 34, C_MUTED, 0, 1);
 	if(pill_button(UI_OPEN_LOGS, L"Kayıtları aç", cx + 12, y, 114, 34, false, true))
@@ -2242,7 +2271,7 @@ static void capture_hotkey(int vk)
 {
 	if(vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU || vk == VK_LWIN || vk == VK_RWIN)
 		return;
-	int *target = ui.capturing == UI_HK_AUDIO ? &ui.draft.hotkey_audio : ui.capturing == UI_HK_VIDEO ? &ui.draft.hotkey_video : &ui.draft.hotkey_mute;
+	int *target = ui.capturing == UI_HK_AUDIO ? &ui.draft.hotkey_audio : ui.capturing == UI_HK_VIDEO ? &ui.draft.hotkey_video : ui.capturing == UI_HK_MINI ? &ui.draft.hotkey_mini : &ui.draft.hotkey_mute;
 	if(vk == VK_DELETE)
 		*target = 0;
 	else if(vk != VK_ESCAPE)
@@ -2300,9 +2329,9 @@ static void tray_note(const wchar_t *text)
 // What the PC's Wi-Fi carried in all, both ways, since the last window. The stream is only part of
 // the download, so a much bigger download or any big upload (a Discord stream, a game update) tells
 // that the PC itself is taking the Wi-Fi time the PS5 stream needs.
-static void wifi_traffic(char *out, size_t size, DWORD now, double *down_mbps)
+static void wifi_traffic(char *out, size_t size, DWORD now, double *down_mbps, double *up_mbps)
 {
-	*down_mbps = -1;
+	*down_mbps = *up_mbps = -1;
 	MIB_IF_TABLE2 *table = NULL;
 	if(GetIfTable2(&table) != NO_ERROR)
 		return;
@@ -2332,7 +2361,8 @@ static void wifi_traffic(char *out, size_t size, DWORD now, double *down_mbps)
 	ULONG64 din = in - old_in, dout = out_bytes - old_out;
 	double secs = elapsed / 1000.0;
 	*down_mbps = din * 8 / secs / 1e6;
-	snprintf(out, size, ", PC Wi-Fi down %.1f Mbps, up %.1f Mbps", *down_mbps, dout * 8 / secs / 1e6);
+	*up_mbps = dout * 8 / secs / 1e6;
+	snprintf(out, size, ", PC Wi-Fi down %.1f Mbps, up %.1f Mbps", *down_mbps, *up_mbps);
 }
 
 // Runs from the half-second timer, whether the window is showing or not.
@@ -2400,8 +2430,8 @@ static void connection_watch(void)
 	if(now - ui.weak_checked_at < WEAK_WINDOW_MS)
 		return;
 	char traffic[64] = "";
-	double down_mbps;
-	wifi_traffic(traffic, sizeof(traffic), now, &down_mbps);
+	double down_mbps, up_mbps;
+	wifi_traffic(traffic, sizeof(traffic), now, &down_mbps, &up_mbps);
 	// What the stream itself brings, so the rest is the PC's own downloads. With video off the PS5 still
 	// sends the small picture that isn't shown.
 	double stream_mbps = g.want_video ? (g.sess_mbps_n ? g.sess_mbps_sum / g.sess_mbps_n : 0.0) : settings_get().ao_kbps / 1000.0 + 0.5;
@@ -2410,6 +2440,8 @@ static void connection_watch(void)
 	char fake_download[16];
 	if(GetEnvironmentVariableA("PSSTREAM_TEST_PC_DOWNLOAD", fake_download, sizeof(fake_download)))
 		down_mbps = atof(fake_download);
+	if(GetEnvironmentVariableA("PSSTREAM_TEST_PC_UPLOAD", fake_download, sizeof(fake_download)))
+		up_mbps = atof(fake_download);
 #endif
 	double pc_download = down_mbps - stream_mbps;
 	int lost = g.video_lost_total - ui.weak_lost, drops = g.audio_dropouts - ui.weak_drops;
@@ -2495,9 +2527,13 @@ static void connection_watch(void)
 	bool long_bad = ui.weak_streak == WEAK_STREAK_MODEM;
 	if(weak_now && (long_bad || !ui.weak_shown_at || now - ui.weak_shown_at > WEAK_REPEAT_MS))
 	{
+		// 3 breaks in the sound with next to no frame lost said "the video is stuttering" on 2026-12-23
+		bool picture = g.want_video && lost >= WEAK_LOST_FRAMES;
+		// Gameplay sends next to nothing, so this is a Discord stream or an upload sharing the Wi-Fi
+		bool pc_sends = up_mbps >= PC_UPLOAD_BUSY_MBPS;
 		bool pc_busy = modem_known && !pc_leg_ok && pc_download >= PC_DOWNLOAD_BUSY_MBPS;
 		CHIAKI_LOGI(&g.log, "Weak connection warning shown%s%s%s", long_bad ? ", 2 minutes in a row" : "",
-				!modem_known ? "" : pc_leg_ok ? ", PC to modem fine" : ", PC to modem weak too", pc_busy ? ", the PC is downloading" : "");
+				!modem_known ? "" : pc_leg_ok ? ", PC to modem fine" : ", PC to modem weak too", pc_busy ? ", the PC is downloading" : pc_sends ? ", the PC is sending" : "");
 		ui.weak = true;
 		ui.weak_shown_at = now;
 		ui.loop = loop_now;
@@ -2505,7 +2541,7 @@ static void connection_watch(void)
 		bool slow_band = g.wifi_channel >= 1 && g.wifi_channel <= 14;
 		Settings now_settings = settings_get();
 		// The video is often full screen with this window away in the tray
-		if(!long_bad && !loop_now && g.want_video && (!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)))
+		if(!long_bad && !loop_now && picture && (!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)))
 			tray_note(L"Görüntü takılıyor. Kaliteyi düşürmek için Steadcast'i aç");
 		LONG moved_at = g.wifi_moved_at;
 		if(long_bad)
@@ -2518,7 +2554,7 @@ static void connection_watch(void)
 		else if(pc_busy)
 		{
 			wchar_t text[256];
-			swprintf(text, 256, tr(g.want_video ? L"Görüntü takılıyor: bu bilgisayar şu an internetten bir şey indiriyor (%.0f Mbps) ve Wi-Fi'ı oyunla paylaşıyor. İndirmeyi veya güncellemeyi durdurmak düzeltir"
+			swprintf(text, 256, tr(picture ? L"Görüntü takılıyor: bu bilgisayar şu an internetten bir şey indiriyor (%.0f Mbps) ve Wi-Fi'ı oyunla paylaşıyor. İndirmeyi veya güncellemeyi durdurmak düzeltir"
 					: L"Ses kesiliyor: bu bilgisayar şu an internetten bir şey indiriyor (%.0f Mbps) ve Wi-Fi'ı oyunla paylaşıyor. İndirmeyi veya güncellemeyi durdurmak düzeltir"), pc_download);
 			set_status(text);
 			if(!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd))
@@ -2530,10 +2566,17 @@ static void connection_watch(void)
 				tray_note(L"Görüntü kare kaybediyor. Kaliteyi yükseltmek için Steadcast'i aç");
 			set_status(L"Görüntü takılıyor: bu kalite PS5'e kayıp kareyi onaracak yer bırakmıyor. \"Kaliteyi yükselt\" daha akıcı yapar");
 		}
-		else if(pc_leg_ok && g.want_video && preset_lower(&now_settings) >= 0)
+		else if(pc_sends)
+		{
+			wchar_t text[256];
+			swprintf(text, 256, tr(picture ? L"Görüntü takılıyor. Bu bilgisayar aynı anda internete %.0f Mbps gönderiyor (Discord yayını gibi). Onun kalitesini düşürmek yardımcı olabilir"
+					: L"Ses kesiliyor. Bu bilgisayar aynı anda internete %.0f Mbps gönderiyor (Discord yayını gibi). Onun kalitesini düşürmek yardımcı olabilir"), up_mbps);
+			set_status(text);
+		}
+		else if(pc_leg_ok && picture && preset_lower(&now_settings) >= 0)
 			set_status(L"Görüntü takılıyor. Bilgisayarın Wi-Fi'ı sağlam, sorun PS5 ile modem arasında. \"Kaliteyi düşür\" yardımcı olur");
 		else if(pc_leg_ok)
-			set_status(g.want_video ? L"Görüntü takılıyor. Bilgisayarın Wi-Fi'ı sağlam, sorun PS5 ile modem arasında. PS5'i modeme yaklaştırmak iyi gelir"
+			set_status(picture ? L"Görüntü takılıyor. Bilgisayarın Wi-Fi'ı sağlam, sorun PS5 ile modem arasında. PS5'i modeme yaklaştırmak iyi gelir"
 					: L"Ses kesiliyor. Bilgisayarın Wi-Fi'ı sağlam, sorun PS5 ile modem arasında. PS5'i modeme yaklaştırmak iyi gelir");
 		else if(moved_at && GetTickCount() - (DWORD)moved_at < WIFI_MOVED_RECENT_MS)
 		{
@@ -2545,14 +2588,14 @@ static void connection_watch(void)
 		{
 			// A fading signal is fixed by distance, whatever the band
 			wchar_t text[256];
-			swprintf(text, 256, tr(g.want_video ? L"Görüntü takılıyor. Wi-Fi sinyali zayıf (%%%ld); bilgisayarı modeme yaklaştırmak çok iyi gelir"
+			swprintf(text, 256, tr(picture ? L"Görüntü takılıyor. Wi-Fi sinyali zayıf (%%%ld); bilgisayarı modeme yaklaştırmak çok iyi gelir"
 					: L"Ses kesiliyor. Wi-Fi sinyali zayıf (%%%ld); bilgisayarı modeme yaklaştırmak çok iyi gelir"), (long)signal);
 			set_status(text);
 		}
-		else if(g.want_video && preset_lower(&now_settings) >= 0)
+		else if(picture && preset_lower(&now_settings) >= 0)
 			// What helps right away on any Wi-Fi, and the button for it is next to this text
 			set_status(L"Görüntü takılıyor. Wi-Fi bu kaliteyi taşıyamıyor; \"Kaliteyi düşür\" görüntüyü akıcı yapar");
-		else if(g.want_video)
+		else if(picture)
 			set_status(L"Bağlantı zayıf, görüntü kare kaybediyor");
 		else
 			set_status(L"Wi-Fi zayıf, ses kesiliyor. Modeme yaklaşmak iyi gelir");
@@ -2595,6 +2638,7 @@ static void tray_menu(void)
 	AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
 	AppendMenuW(menu, MF_STRING | (g.want_audio ? MF_CHECKED : 0), 2, tr(L"Ses"));
 	AppendMenuW(menu, MF_STRING | (g.want_video ? MF_CHECKED : 0), 3, tr(L"Görüntü"));
+	AppendMenuW(menu, MF_STRING | (g.want_video && g.mini ? MF_CHECKED : 0), 6, tr(L"Mini pencere"));
 	AppendMenuW(menu, MF_STRING | (g.muted ? MF_CHECKED : 0), 5, tr(L"Sesi kıs"));
 	// The same choices as the row on the Play page, for someone who keeps the window in the tray
 	HMENU quality = CreatePopupMenu();
@@ -2618,6 +2662,8 @@ static void tray_menu(void)
 		toggle(cmd == 2 ? UI_AUDIO : UI_VIDEO);
 	else if(cmd == 5)
 		mute_toggle();
+	else if(cmd == 6)
+		mini_toggle();
 	else if(cmd == 10)
 		audio_only_select();
 	else if(cmd >= 11 && cmd < 11 + PRESET_COUNT)
@@ -2821,6 +2867,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 		case WM_HOTKEY:
 			if(wp == HOTKEY_MUTE)
 				mute_toggle();
+			else if(wp == HOTKEY_MINI)
+				mini_toggle();
 			else
 				toggle(wp == HOTKEY_AUDIO ? UI_AUDIO : UI_VIDEO);
 			ui_frame();
@@ -3209,6 +3257,11 @@ static DWORD WINAPI ui_test_main(void *arg)
 	set_status(L"Bağlandı. Görüntü açık");
 	Sleep(500);
 	test_shot(dir, L"play_live");
+	test_click(UI_MINI);
+	bool mini_on = g.mini != 0;
+	test_shot(dir, L"play_mini");
+	test_click(UI_MINI);
+	CHIAKI_LOGI(&g.log, "[mini button] %s", mini_on && !g.mini ? "right" : "WRONG");
 	g.want_audio = g.want_video = g.connected = 0;
 	set_status(L"Kapalı. Başlamak için Ses veya Görüntü'ye bas");
 	Sleep(400);
@@ -3467,7 +3520,7 @@ static DWORD WINAPI demo_main(void *arg)
 			}
 			// Every way of drawing in turn, while the window changes size
 			char looks[8] = "";
-			GetEnvironmentVariableA("PSSTREAM_TEST_LOOKS", looks, sizeof(looks)); // f 2x, s FSR, S always FSR, a the app's AI, r RTX, v vivid, w window size, d as if dragged
+			GetEnvironmentVariableA("PSSTREAM_TEST_LOOKS", looks, sizeof(looks)); // f 2x, s FSR, S always FSR, a the app's AI, r RTX, v vivid, w window size, d as if dragged, m the mini window and back
 			if(looks[0] && count % 10 == 5)
 			{
 				int step = count / 10, up = step / 2 % 3;
@@ -3482,6 +3535,33 @@ static DWORD WINAPI demo_main(void *arg)
 				DWORD owner = 0;
 				while((video = FindWindowExW(NULL, video, NULL, tr(L"Steadcast - Görüntü"))) && GetWindowThreadProcessId(video, &owner) && owner != GetCurrentProcessId())
 					;
+				static RECT before;
+				if(video && strchr(looks, 'm') && step % 4 == 1)
+				{
+					GetWindowRect(video, &before);
+					g.mini = 1;
+				}
+				else if(video && strchr(looks, 'm') && step % 4 == 2)
+				{
+					RECT r;
+					GetWindowRect(video, &r);
+					int w = r.right - r.left, h = r.bottom - r.top;
+					MONITORINFO mi = { sizeof(mi) };
+					GetMonitorInfoW(MonitorFromWindow(video, MONITOR_DEFAULTTONEAREST), &mi);
+					LRESULT middle = SendMessageW(video, WM_NCHITTEST, 0, MAKELPARAM(r.left + w / 2, r.top + h / 2));
+					LRESULT corner = SendMessageW(video, WM_NCHITTEST, 0, MAKELPARAM(r.right - 2, r.bottom - 2));
+					bool inside = r.left >= mi.rcWork.left && r.top >= mi.rcWork.top && r.right <= mi.rcWork.right && r.bottom <= mi.rcWork.bottom;
+					bool right = !(GetWindowLongW(video, GWL_STYLE) & WS_SYSMENU) && abs(h - w * 9 / 16) <= 1 && inside && middle == HTCAPTION && corner == HTBOTTOMRIGHT;
+					CHIAKI_LOGI(&g.log, "[mini] %ldx%ld at %ld,%ld, middle %ld, corner %ld: %s", (long)w, (long)h, r.left, r.top, (long)middle, (long)corner, right ? "right" : "WRONG");
+					SendMessageW(video, WM_NCLBUTTONDBLCLK, HTCAPTION, MAKELPARAM(r.left + w / 2, r.top + h / 2));
+				}
+				else if(video && strchr(looks, 'm') && step % 4 == 3)
+				{
+					RECT r;
+					GetWindowRect(video, &r);
+					CHIAKI_LOGI(&g.log, "[mini] back to %ldx%ld at %ld,%ld: %s", r.right - r.left, r.bottom - r.top, r.left, r.top,
+						EqualRect(&r, &before) && (GetWindowLongW(video, GWL_STYLE) & WS_SYSMENU) ? "right" : "WRONG");
+				}
 				if(video && strchr(looks, 'd'))
 					for(int i = 0; i < 12; i++, Sleep(8))
 						SetWindowPos(video, NULL, 0, 0, 900 + (step * 37 + i * 16) % 600, 560 + (step * 23 + i * 9) % 340, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
