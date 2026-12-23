@@ -20,12 +20,12 @@ BEGIN
 	BEGIN
 		BLOCK "040904b0"
 		BEGIN
-			VALUE "CompanyName", "PS Stream contributors"
+			VALUE "CompanyName", "Steadcast contributors"
 			VALUE "FileDescription", PS_FILE_DESCRIPTION
 			VALUE "FileVersion", PSV_STRING
 			VALUE "InternalName", PS_FILE_NAME
 			VALUE "OriginalFilename", PS_FILE_NAME
-			VALUE "ProductName", "PS Stream"
+			VALUE "ProductName", "Steadcast"
 			VALUE "ProductVersion", PSV_STRING
 			VALUE "LegalCopyright", "Free software under the GNU AGPL v3"
 			VALUE "Comments", "Unofficial PS5 Remote Play client built on chiaki-ng. Source: https://github.com/Warhead500metalmonster/ps-stream"

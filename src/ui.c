@@ -55,7 +55,8 @@
 #define C_TEXT WHITE(255)
 #define C_MUTED WHITE(165)
 // PlayStation blue on deep navy, with white for whatever has focus, like the console's own menus
-#define C_ACCENT COLOR(255, 0, 112, 209)
+#define C_ACCENT COLOR(255, 8, 108, 220) // the blue of the icon
+#define C_ICE COLOR(255, 169, 216, 255) // the lower half of its S
 #define C_GREEN COLOR(255, 74, 222, 128)
 #define C_AMBER COLOR(255, 251, 191, 36)
 #define C_DARK COLOR(255, 24, 26, 31)
@@ -63,7 +64,7 @@
 #define C_FIELD_RGB RGB(20, 32, 58)
 #define C_GLASS COLOR(112, 12, 28, 64) // panels and tiles, letting the background show through
 #define C_BAR COLOR(214, 7, 17, 40)
-#define C_NAVY_TOP RGB(5, 16, 44)
+#define C_NAVY_TOP RGB(4, 20, 58)
 
 #define ICON_AUDIO L""
 #define ICON_VIDEO L""
@@ -80,9 +81,9 @@
 
 #define GRAPH_SECONDS 120
 
-enum { UI_NONE, UI_NAV0, UI_NAV1, UI_NAV2, UI_AUDIO, UI_VIDEO, UI_MUTE, UI_LOWER, UI_HK_MUTE, UI_DETAILS, UI_ADVANCED, UI_SIMPLE, UI_APPLY, UI_FIND, UI_LOGIN, UI_ACCOUNT_CLEAR, UI_PAIR, UI_REPAIR,
-	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_SWIPE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_UPSCALE3, UI_SHARPEN, UI_VIVID, UI_AUTO_QUALITY, UI_IDS,
-	UI_PRESET0 = 60, UI_RES0 = 68, UI_FPS0 = 74, UI_CODEC0 = 78, UI_LANG0 = 82, UI_FG0 = 88, UI_MAX = 96 };
+enum { UI_NONE, UI_NAV0, UI_NAV1, UI_NAV2, UI_NAV3, UI_AUDIO, UI_VIDEO, UI_MUTE, UI_LOWER, UI_HK_MUTE, UI_DETAILS, UI_ADVANCED, UI_SIMPLE, UI_APPLY, UI_FIND, UI_LOGIN, UI_ACCOUNT_CLEAR, UI_PAIR, UI_REPAIR,
+	UI_DEVICE, UI_HK_AUDIO, UI_HK_VIDEO, UI_HW, UI_RECONNECT, UI_WIFI, UI_AUTOSTART, UI_AUTOWAKE, UI_GAMEPAD, UI_WINSTART, UI_TRAY, UI_QUICK_VOLUME, UI_WAKE, UI_SWIPE, UI_UPDATE_NOW, UI_OPEN_LOGS, UI_OPEN_REPO, UI_BITRATE, UI_AO_BITRATE, UI_VOLUME, UI_BUFFER, UI_LOSS, UI_AUDIO_ONLY, UI_TOUR_SKIP, UI_TOUR_BACK, UI_TOUR_NEXT, UI_TOUR_AGAIN, UI_PAD_ON, UI_FRAMEGEN, UI_UPSCALE, UI_UPSCALE0, UI_UPSCALE1, UI_UPSCALE2, UI_UPSCALE3, UI_SHARPEN, UI_VIVID, UI_AUTO_QUALITY, UI_PAD_RUMBLE, UI_PAD_DEAD, UI_PAD_TRIGGERS, UI_PAD_SHAKE, UI_PAD_STIFF, UI_DRIFT, UI_DRIFT_CLEAR, UI_FIX, UI_FIX_GO, UI_FIX_NO, UI_FIX_OLD, UI_IDS,
+	UI_PRESET0 = 80, UI_RES0 = 88, UI_FPS0 = 94, UI_CODEC0 = 98, UI_LANG0 = 102, UI_FG0 = 108, UI_MAX = 116 };
 // Two widgets with one number pull the same animation both ways, and both stop halfway
 _Static_assert(UI_IDS <= UI_PRESET0, "the widget numbers run into the presets");
 
@@ -101,6 +102,7 @@ static struct {
 	short graph_fps[GRAPH_SECONDS], graph_lost[GRAPH_SECONDS]; // the last two minutes, oldest first
 	int graph_n, graph_lost_seen;
 	bool graph_odd, sharpen_unsaved, vivid_unsaved;
+	bool pad_unsaved;
 	bool details, advanced, was_live, weak, volume_unsaved;
 	int weak_lost, weak_drops, weak_streak;
 	unsigned loop_gaps_seen, loop_gaps3_seen; // frame gap counts at the last warning window
@@ -115,7 +117,8 @@ static struct {
 	DWORD pad_checked_at, pad_offer_at;
 	HICON logo;
 	UINT taskbar_created;
-	bool in_tray;
+	bool in_tray, note_icon; // the icon is there for good, or only for a note
+	DWORD note_icon_at;
 	HBRUSH field_brush;
 
 	int page;
@@ -128,6 +131,7 @@ static struct {
 	RectF rects[UI_MAX];
 	bool rect_set[UI_MAX];
 	int hot_id;
+	int focus, key_click, key_step; // the widget Tab chose, one pressed with a key, and a slider moved with one
 	int tour; // step of the first-run tour plus one, 0 when it isn't showing
 	bool tour_pending;
 	RectF card_rects[2]; // audio and video cards, for the tour's spotlight
@@ -224,33 +228,32 @@ static void glow(GpGraphics *gx, float cx, float cy, float radius, ARGB color)
 	GdipDeletePath(p);
 }
 
-// Triangle, circle, cross and square as outlines, in device pixels
-static void ps_shape(GpGraphics *gx, int kind, float cx, float cy, float size, float rotate, ARGB color)
+// The icon's S as two halves, in device pixels. The numbers are those of docs/icon.svg, on its 100 by
+// 100 square, which lands at x, y with the given size.
+static void mark_draw(GpGraphics *gx, float x, float y, float size, ARGB top, ARGB bottom)
 {
-	GpPen *pen;
-	GdipCreatePen1(color, size * 0.09f, UnitPixel, &pen);
-	GdipSetPenLineJoin(pen, LineJoinRound);
-	GdipSetPenStartCap(pen, LineCapRound);
-	GdipSetPenEndCap(pen, LineCapRound);
-	GdipTranslateWorldTransform(gx, cx, cy, MatrixOrderPrepend);
-	GdipRotateWorldTransform(gx, rotate, MatrixOrderPrepend);
-	float r = size / 2;
-	if(kind == 0)
+	GpPath *p;
+	GdipCreatePath(FillModeAlternate, &p);
+	GdipAddPathLine(p, 79, 15, 41, 15);
+	GdipAddPathArc(p, 20, 15, 42, 42, 270, -180);
+	GdipAddPathLine(p, 42.9f, 57, 52.7f, 43);
+	GdipAddPathArc(p, 34, 29, 14, 14, 90, 180);
+	GdipAddPathLine(p, 41, 29, 69.2f, 29);
+	GdipClosePathFigure(p);
+	GdipTranslateWorldTransform(gx, x, y, MatrixOrderPrepend);
+	GdipScaleWorldTransform(gx, size / 100, size / 100, MatrixOrderPrepend);
+	for(int half = 0; half < 2; half++)
 	{
-		GpPointF points[3] = { { 0, -r }, { r * 0.92f, r * 0.62f }, { -r * 0.92f, r * 0.62f } };
-		GdipDrawPolygon(gx, pen, points, 3);
+		GpSolidFill *b;
+		GdipCreateSolidFill(half ? bottom : top, &b);
+		GdipFillPath(gx, (GpBrush *)b, p);
+		GdipDeleteBrush((GpBrush *)b);
+		// The lower half is the upper one turned around the middle
+		GdipTranslateWorldTransform(gx, 100, 100, MatrixOrderPrepend);
+		GdipRotateWorldTransform(gx, 180, MatrixOrderPrepend);
 	}
-	else if(kind == 1)
-		GdipDrawEllipse(gx, pen, -r, -r, size, size);
-	else if(kind == 2)
-	{
-		GdipDrawLine(gx, pen, -r, -r, r, r);
-		GdipDrawLine(gx, pen, -r, r, r, -r);
-	}
-	else
-		GdipDrawRectangle(gx, pen, -r * 0.86f, -r * 0.86f, size * 0.86f, size * 0.86f);
 	GdipResetWorldTransform(gx);
-	GdipDeletePen(pen);
+	GdipDeletePath(p);
 }
 
 static void background_paint(GpGraphics *gx)
@@ -258,21 +261,17 @@ static void background_paint(GpGraphics *gx)
 	float w = F(UI_W), h = F(UI_H);
 	GpPointF a = { 0, 0 }, b = { 0, h };
 	GpLineGradient *grad;
-	GdipCreateLineBrush(&a, &b, COLOR(255, 5, 16, 44), COLOR(255, 1, 4, 14), WrapModeTile, &grad);
+	GdipCreateLineBrush(&a, &b, COLOR(255, 4, 20, 58), COLOR(255, 1, 5, 18), WrapModeTile, &grad);
 	GdipFillRectangle(gx, (GpBrush *)grad, 0, 0, w, h);
 	GdipDeleteBrush((GpBrush *)grad);
-	glow(gx, w * 0.92f, h * 0.04f, w * 0.58f, COLOR(92, 0, 112, 209));
-	glow(gx, w * 0.04f, h * 0.98f, w * 0.46f, COLOR(64, 40, 56, 190));
+	glow(gx, w * 0.92f, h * 0.04f, w * 0.58f, COLOR(100, 10, 123, 234));
+	glow(gx, w * 0.04f, h * 0.98f, w * 0.46f, COLOR(70, 0, 60, 190));
 	glow(gx, w * 0.45f, h * 0.55f, w * 0.40f, COLOR(26, 0, 140, 255));
 	wave(gx, 0, 0, w, h, 0.62f, 0.86f, 0.30f, 0.58f, COLOR(8, 140, 190, 255));
 	wave(gx, 0, 0, w, h, 0.84f, 0.62f, 0.98f, 0.70f, COLOR(10, 140, 190, 255));
-	// The four button shapes, faint and in their own colours, as on the console's start screen
+	// The icon's S, large and faint, reaching out of the lower right corner
 	GdipSetSmoothingMode(gx, SmoothingModeAntiAlias);
-	float u = w / 920;
-	ps_shape(gx, 0, w * 0.70f, h * 0.83f, 120 * u, -8, COLOR(22, 64, 226, 196));
-	ps_shape(gx, 1, w * 0.84f, h * 0.71f, 104 * u, 0, COLOR(22, 255, 96, 110));
-	ps_shape(gx, 2, w * 0.95f, h * 0.88f, 92 * u, 6, COLOR(24, 120, 176, 255));
-	ps_shape(gx, 3, w * 0.57f, h * 0.95f, 84 * u, 12, COLOR(22, 255, 120, 220));
+	mark_draw(gx, w * 0.46f, h * 0.20f, w * 0.62f, WHITE(9), COLOR(16, 169, 216, 255));
 }
 
 // ---------- widgets ----------
@@ -327,7 +326,7 @@ static Hit hit(int id, float x, float y, float w, float h)
 		ui.press = false;
 	}
 	out.held = ui.active == id;
-	out.click = ui.release && ui.released_id == id && out.hot;
+	out.click = (ui.release && ui.released_id == id && out.hot) || ui.key_click == id;
 	return out;
 }
 
@@ -384,6 +383,12 @@ static bool slider(int id, float x, float y, float w, int *value, int min, int m
 		float t = (ui.mx - F(x)) / F(w);
 		t = t < 0 ? 0 : t > 1 ? 1 : t;
 		*value = min + (int)(t * (max - min) + 0.5f);
+	}
+	else if(ui.key_step && ui.focus == id)
+	{
+		int step = (max - min) / 20 > 1 ? (max - min) / 20 : 1;
+		*value += ui.key_step * step;
+		*value = *value < min ? min : *value > max ? max : *value;
 	}
 	float t = (float)(*value - min) / (max - min);
 	fill_round(x, y + 12, w, 4, 2, WHITE(45));
@@ -543,7 +548,7 @@ static void hotkey_name(int hotkey, wchar_t *out, size_t n)
 
 static void show_page(int page)
 {
-	if(page == PAGE_SETTINGS && ui.page != PAGE_SETTINGS)
+	if((page == PAGE_SETTINGS || page == PAGE_PAD) && ui.page != page)
 		ui.draft = settings_get();
 	ui.page = page;
 	ui.capturing = 0;
@@ -752,9 +757,9 @@ static void metric(float x, float y, float w, const wchar_t *label, const wchar_
 static void feature(int id, float x, float y, float w, float h, const wchar_t *icon, const wchar_t *title, const wchar_t *sub, bool on)
 {
 	float lit = anim(id + UI_MAX, on ? 1.0f : 0);
-	fill_round(x, y, w, h, 18, mix(C_GLASS, COLOR(70, 0, 112, 209), lit));
-	stroke_round(x + 0.5f, y + 0.5f, w - 1, h - 1, 18, 1, mix(WHITE(20), COLOR(190, 70, 160, 255), lit));
-	text(icon, ui.icon, x + 14, y + 10, 30, 30, mix(WHITE(170), COLOR(255, 120, 190, 255), lit), 1, 1);
+	fill_round(x, y, w, h, 18, mix(C_GLASS, COLOR(78, 10, 123, 234), lit));
+	stroke_round(x + 0.5f, y + 0.5f, w - 1, h - 1, 18, 1, mix(WHITE(20), COLOR(170, 169, 216, 255), lit));
+	text(icon, ui.icon, x + 14, y + 10, 30, 30, mix(WHITE(170), C_ICE, lit), 1, 1);
 	text(title, ui.semi, x + 18, y + h - 54, w - 30, 24, C_TEXT, 0, 1);
 	if(sub)
 		text(sub, ui.small, x + 18, y + h - 31, w - 30, 20, C_MUTED, 0, 1);
@@ -790,7 +795,7 @@ static void graph_draw(float x, float y, float w, float h)
 	GdipFillPolygon(ui.gx, (GpBrush *)area, line, ui.graph_n + 2, FillModeAlternate);
 	GdipDeleteBrush((GpBrush *)area);
 	GpPen *pen;
-	GdipCreatePen1(COLOR(255, 110, 185, 255), F(1.8f), UnitPixel, &pen);
+	GdipCreatePen1(C_ICE, F(1.8f), UnitPixel, &pen);
 	GdipSetPenLineJoin(pen, LineJoinRound);
 	GdipDrawLines(ui.gx, pen, line, ui.graph_n);
 	GdipDeletePen(pen);
@@ -832,7 +837,7 @@ static void page_play(void)
 	ui.card_rects[0] = (RectF){ 24, cy, cw, ch };
 	ui.card_rects[1] = (RectF){ 24 + cw + 16, cy, cw, ch };
 	float row1 = cy + 90 + 16 * open, row2 = cy + 137 + 38 * open;
-	card(UI_AUDIO, 24, cy, cw, ch, COLOR(255, 86, 72, 206), COLOR(255, 20, 18, 74), ICON_AUDIO, L"Ses", g.want_audio != 0);
+	card(UI_AUDIO, 24, cy, cw, ch, COLOR(255, 40, 142, 196), COLOR(255, 6, 40, 92), ICON_AUDIO, L"Ses", g.want_audio != 0);
 
 	wchar_t info[128], device_w[64];
 	wcscpy(device_w, tr(L"Windows varsayılanı"));
@@ -868,14 +873,14 @@ static void page_play(void)
 		ui.tip = L"Oyun sesinin seviyesi. %100 üstü sesi yükseltir.";
 
 	float vx = 24 + cw + 16;
-	card(UI_VIDEO, vx, cy, cw, ch, COLOR(255, 0, 126, 226), COLOR(255, 0, 32, 96), ICON_VIDEO, L"Görüntü", g.want_video != 0);
+	card(UI_VIDEO, vx, cy, cw, ch, COLOR(255, 10, 123, 234), COLOR(255, 0, 34, 122), ICON_VIDEO, L"Görüntü", g.want_video != 0);
 	if(mouse_in(vx, cy, cw, ch))
 		ui.tip = L"Görüntü penceresinde F11 tam ekran yapar.";
 	wchar_t rate[32];
 	bitrate_text(rate, 32, s.kbps);
 	swprintf(info, 128, L"%dp  ·  %d FPS  ·  %ls  ·  %ls", resolutions[s.res].height, s.fps, rate, s.h265 ? L"H.265" : L"H.264");
 	card_info(vx + 22, row1, cw - 44, info, COLOR(95, 0, 0, 0));
-	text(L"Discord'da \"PS Stream - Görüntü\" penceresini seç", ui.small, vx + 36, row2, cw - 60, 28, WHITE(185), 0, 1);
+	text(L"Discord'da \"Steadcast - Görüntü\" penceresini seç", ui.small, vx + 36, row2, cw - 60, 28, WHITE(185), 0, 1);
 
 	// None of these reconnect, as they only change what this PC does with the picture
 	bool rtx = g.gpu_vendor == VENDOR_NVIDIA, look_changed = false;
@@ -896,7 +901,7 @@ static void page_play(void)
 	}
 	fx += fw + 12;
 	feature(UI_UPSCALE, fx, fy, fw, fh, L"\uE740", s.upscale != UPSCALE_FSR ? L"AI büyütme" : L"FSR büyütme",
-			s.upscale == UPSCALE_PLAIN ? L"Büyüyünce net kalır" : s.upscale == UPSCALE_RTX ? L"RTX yapay zekâsı" : s.upscale == UPSCALE_AI ? L"PS Stream yapay zekâsı" : L"AMD FSR", s.upscale != UPSCALE_PLAIN);
+			s.upscale == UPSCALE_PLAIN ? L"Büyüyünce net kalır" : s.upscale == UPSCALE_RTX ? L"RTX yapay zekâsı" : s.upscale == UPSCALE_AI ? L"Steadcast yapay zekâsı" : L"AMD FSR", s.upscale != UPSCALE_PLAIN);
 	if(mouse_in(fx, fy, fw, fh))
 		ui.tip = rtx ? L"NVIDIA RTX yapay zekâsı görüntüyü pencereye büyütürken netleştirir. FSR için: Gelişmiş ayarlar."
 			: L"Uygulamanın kendi yapay zekâsı görüntüyü pencereye büyütürken netleştirir. FSR için: Gelişmiş ayarlar.";
@@ -1019,12 +1024,11 @@ static void page_play(void)
 	{
 		DWORD seconds = (GetTickCount() - g.connected_at) / 1000;
 		swprintf(uptime, 32, L"%02lu:%02lu:%02lu", seconds / 3600, seconds / 60 % 60, seconds % 60);
-		// Measured once when connecting; 1 ms exactly is the library's "couldn't measure" value
-		ping_ms = (int)(g.session.rtt_us / 1000);
-		if(g.session.rtt_us != 1000)
+		// Live from the PS5. Before its first answer, what the library measured when connecting, where 1 ms
+		// exactly means it couldn't.
+		ping_ms = g.ps5_answers > 0 && g.ps5_ping_ms >= 0 ? (int)g.ps5_ping_ms : g.session.rtt_us != 1000 ? (int)(g.session.rtt_us / 1000) : -1;
+		if(ping_ms >= 0)
 			swprintf(ping, 32, L"%d ms", ping_ms);
-		else
-			ping_ms = -1;
 		if(g.want_audio)
 			swprintf(audio, 64, tr(L"%d ms tampon, %ld kesinti"), g.audio_target_ms, (long)g.audio_dropouts);
 		if(g.want_video && g.video_fps10)
@@ -1073,7 +1077,7 @@ static bool settings_dirty(const Settings *a, const Settings *b)
 	return a->res != b->res || a->fps != b->fps || a->kbps != b->kbps || a->h265 != b->h265 || a->hw != b->hw
 		|| a->framegen != b->framegen || a->upscale != b->upscale || a->ao_kbps != b->ao_kbps || a->loss_pct != b->loss_pct
 		|| a->wifi_opt != b->wifi_opt || a->autostart_audio != b->autostart_audio
-		|| a->win_start != b->win_start || a->tray != b->tray || a->auto_wake != b->auto_wake || a->gamepad != b->gamepad || a->touch_swipe != b->touch_swipe
+		|| a->win_start != b->win_start || a->tray != b->tray || a->auto_wake != b->auto_wake || a->gamepad != b->gamepad || a->touch_swipe != b->touch_swipe || a->pad_triggers != b->pad_triggers
 		|| a->reconnect != b->reconnect || a->hotkey_audio != b->hotkey_audio || a->hotkey_video != b->hotkey_video || a->hotkey_mute != b->hotkey_mute
 		|| strcmp(a->device, b->device) != 0;
 }
@@ -1098,6 +1102,12 @@ static void device_picker(float x, float y, float w)
 	text(device_w, ui.body, x + 14, y, w - 28, 40, C_TEXT, 0, 1);
 	if(dev.click)
 		ui.open_device_menu = true;
+}
+
+static void advanced_set(bool on)
+{
+	ui.advanced = on;
+	config_set_int("advanced", on);
 }
 
 static void page_settings_simple(void)
@@ -1163,10 +1173,10 @@ static void page_settings_simple(void)
 	y = py + ph - 112;
 	if(pill_button(UI_ADVANCED, L"Gelişmiş ayarlar", x, y, w, 46, false, true))
 	{
-		ui.advanced = true;
+		advanced_set(true);
 		ui.again = true;
 	}
-	swprintf(t, 64, L"PS Stream v%hs", APP_VERSION);
+	swprintf(t, 64, L"Steadcast v%hs", APP_VERSION);
 	text(t, ui.small, x, y + 56, w, 30, C_MUTED, 1, 1);
 
 	// Nothing here reconnects the stream, so there's no reason to ask for an Apply press
@@ -1199,26 +1209,26 @@ static void page_settings(void)
 	int res_i = d->res - RES_MIN;
 	chips_row(UI_RES0, res_names, RES_COUNT - RES_MIN, &res_i, cx, y, cw);
 	d->res = res_i + RES_MIN;
-	y += 42;
+	y += 36;
 	row_label(L"Kare hızı", L"60 FPS daha akıcıdır ama daha fazla veri ister.", x, y, pw - 40);
 	int fps_i = d->fps == 60;
 	chips_row(UI_FPS0, fps_names, 2, &fps_i, cx, y, cw);
 	d->fps = fps_i ? 60 : 30;
-	y += 42;
+	y += 36;
 	row_label(L"Bitrate", L"Yüksek bitrate daha temiz görüntü verir, Wi-Fi zayıfsa takılma yapar.", x, y, pw - 40);
 	int steps = d->kbps / 500;
 	slider(UI_BITRATE, cx + 8, y, cw - 94, &steps, 1, 200);
 	d->kbps = steps * 500;
 	bitrate_text(t, 64, d->kbps);
 	text(t, ui.body, cx + cw - 80, y, 80, 30, C_TEXT, 2, 1);
-	y += 42;
+	y += 36;
 	row_label(L"Codec", L"H.265 aynı bitrate'te daha temizdir. H.264 daha uyumludur.", x, y, pw - 40);
 	chips_row(UI_CODEC0, codec_names, 2, &d->h265, cx, y, cw);
-	y += 42;
+	y += 36;
 	static const wchar_t *const fg_names[] = { L"Kapalı", L"2x", L"3x", L"4x" };
 	row_label(L"Kare üretme", L"Kareler arasına yenilerini üretir: 30 FPS'i 60, 90 veya 120 gibi akıtır. Ekranın o kadar Hz olmalı. 17-25 ms geciktirir.", x, y, pw - 40);
 	chips_row(UI_FG0, fg_names, 4, &d->framegen, cx, y, cw);
-	y += 42;
+	y += 36;
 	// RTX sits between the others in the settings, and only NVIDIA cards have it
 	static const wchar_t *const upscale_names[] = { L"Kapalı", L"FSR", L"AI", L"RTX AI" };
 	static const int upscale_at[] = { UPSCALE_PLAIN, UPSCALE_FSR, UPSCALE_AI, UPSCALE_RTX };
@@ -1226,24 +1236,31 @@ static void page_settings(void)
 	row_label(L"Büyütme", L"Görüntü pencereye büyütülürken netleşir. AI her ekran kartında çalışır, RTX AI yalnızca NVIDIA RTX'te. FSR en hafifi.", x, y, pw - 40);
 	chips_row(UI_UPSCALE0, upscale_names, g.gpu_vendor == VENDOR_NVIDIA ? 4 : 3, &upscale_now, cx, y, cw);
 	d->upscale = upscale_at[upscale_now];
-	y += 50;
+	y += 42;
 	heading(L"SADECE SES MODU", x, y);
-	y += 30;
+	y += 28;
 	row_label(L"İstenen veri", L"PS5 görüntüyü yine 360p gönderir ama çözülmez. Wi-Fi'ın kötüyse en düşükte bırak. PS5 kabul etmezse 2 Mbps'ye döner.", x, y, pw - 40);
 	steps = d->ao_kbps / 100;
 	slider(UI_AO_BITRATE, cx + 8, y, cw - 94, &steps, 1, 20);
 	d->ao_kbps = steps * 100;
 	bitrate_text(t, 64, d->ao_kbps);
 	text(t, ui.body, cx + cw - 80, y, 80, 30, C_TEXT, 2, 1);
-	y += 46;
+	y += 40;
 	heading(L"GENEL", x, y);
 	y += 28;
 	float col = (pw - 40 - 20) / 2, x2 = x + col + 20;
 	switch_row(UI_WIFI, L"Düşük gecikme", L"Bağlıyken Windows'un Wi-Fi taramalarını durdurur, bilgisayarı uyanık tutar. Bağlantı kapanınca eski hâline döner.", x, y, col, &d->wifi_opt);
 	switch_row(UI_AUTOSTART, L"Açılışta ses", L"Uygulama açılınca ses kendiliğinden başlar. PS5 kapalıysa açılana kadar dener.", x2, y, col, &d->autostart_audio);
-	y += 40;
+	y += 34;
 	switch_row(UI_WINSTART, L"Windows ile başlat", L"Bilgisayar açılınca uygulama saatin yanında küçük olarak başlar.", x, y, col, &d->win_start);
 	switch_row(UI_TRAY, L"Tepsiye küçült", L"Küçültünce görev çubuğunda yer kaplamaz, saatin yanındaki simgede durur.", x2, y, col, &d->tray);
+	y += 34;
+	switch_row(UI_GAMEPAD, L"PC'deki gamepad", L"PS5'e kol olarak bağlanır. Xbox kolunda Back+Start PS tuşu, Back+Y dokunmatik yüzeydir. DualSense'te hepsi kendi tuşunda", x, y, col, &d->gamepad);
+	switch_row(UI_AUTOWAKE, L"PS5'i uyandır", L"Bağlanırken PS5 uykudaysa açılsın", x2, y, col, &d->auto_wake);
+	y += 34;
+	switch_row(UI_SWIPE, L"Dokunmatikte kaydırma", L"Haritayı veya menüyü parmakla kaydırmak için. Açıkken elin değince harita kendiliğinden açılabilir.", x, y, col + 28, &d->touch_swipe);
+	if(pill_button(UI_TOUR_AGAIN, L"Turu göster", x2 + 44, y, col - 44, 30, false, true))
+		tour_start();
 
 	x = rx + 20;
 	cx = rx + 150;
@@ -1306,15 +1323,184 @@ static void page_settings(void)
 		y += 36;
 	}
 	y += 8;
-	swprintf(t, 64, L"PS Stream v%hs", APP_VERSION);
+	swprintf(t, 64, L"Steadcast v%hs", APP_VERSION);
 	text(t, ui.semi, x, y, 150, 34, C_MUTED, 0, 1);
 	if(pill_button(UI_OPEN_LOGS, L"Kayıtları aç", cx + 12, y, 114, 34, false, true))
 		data_folder_open();
 	if(pill_button(UI_SIMPLE, L"Basit görünüm", cx + 134, y, 114, 34, false, true))
 	{
-		ui.advanced = false;
+		advanced_set(false);
 		ui.again = true;
 	}
+}
+
+// One button of the drawn gamepad: lit while it's held
+static void pad_key(float x, float y, float w, float h, float r, const wchar_t *label, bool down)
+{
+	fill_round(x, y, w, h, r, down ? C_ICE : WHITE(26));
+	if(!down)
+		stroke_round(x + 0.5f, y + 0.5f, w - 1, h - 1, r, 1, WHITE(40));
+	if(label)
+		text(label, ui.small, x - 10, y, w + 20, h, down ? C_DARK : WHITE(200), 1, 1);
+}
+
+static void pad_draw(float x, float y, const ChiakiControllerState *s, bool playstation)
+{
+	#define DOWN(b) ((s->buttons & CHIAKI_CONTROLLER_BUTTON_##b) != 0)
+	fill_round(x, y + 58, 380, 214, 90, WHITE(12));
+	stroke_round(x, y + 58, 380, 214, 90, 1, WHITE(30));
+	for(int side = 0; side < 2; side++)
+	{
+		float tx = side ? x + 246 : x + 34, pull = (side ? s->r2_state : s->l2_state) / 255.0f;
+		fill_round(tx, y, 100, 18, 9, WHITE(26));
+		if(pull > 0.02f)
+			fill_round(tx, y, 100 * pull < 18 ? 18 : 100 * pull, 18, 9, C_ICE);
+		text(side ? (playstation ? L"R2" : L"RT") : (playstation ? L"L2" : L"LT"), ui.small, tx, y, 100, 18, pull > 0.5f ? C_DARK : WHITE(200), 1, 1);
+	}
+	pad_key(x + 34, y + 26, 100, 20, 8, playstation ? L"L1" : L"LB", DOWN(L1));
+	pad_key(x + 246, y + 26, 100, 20, 8, playstation ? L"R1" : L"RB", DOWN(R1));
+	// The touchpad, with the fingers the game would see
+	pad_key(x + 134, y + 74, 112, 58, 10, NULL, DOWN(TOUCHPAD));
+	for(int i = 0; i < CHIAKI_CONTROLLER_TOUCHES_MAX; i++)
+		if(s->touches[i].id >= 0)
+			dot(x + 134 + 100.0f * s->touches[i].x / 1920, y + 74 + 46.0f * s->touches[i].y / 1079, 12, C_ACCENT);
+	pad_key(x + 112, y + 74, 14, 26, 7, NULL, DOWN(SHARE));
+	pad_key(x + 254, y + 74, 14, 26, 7, NULL, DOWN(OPTIONS));
+	pad_key(x + 176, y + 146, 28, 28, 14, L"PS", DOWN(PS));
+	float cx = x + 66, cy = y + 128;
+	pad_key(cx - 13, cy - 39, 26, 26, 6, NULL, DOWN(DPAD_UP));
+	pad_key(cx - 13, cy + 13, 26, 26, 6, NULL, DOWN(DPAD_DOWN));
+	pad_key(cx - 39, cy - 13, 26, 26, 6, NULL, DOWN(DPAD_LEFT));
+	pad_key(cx + 13, cy - 13, 26, 26, 6, NULL, DOWN(DPAD_RIGHT));
+	cx = x + 314;
+	pad_key(cx - 14, cy - 44, 28, 28, 14, playstation ? L"\u25B3" : L"Y", DOWN(PYRAMID));
+	pad_key(cx - 14, cy + 16, 28, 28, 14, playstation ? L"\u2715" : L"A", DOWN(CROSS));
+	pad_key(cx - 44, cy - 14, 28, 28, 14, playstation ? L"\u25A1" : L"X", DOWN(BOX));
+	pad_key(cx + 16, cy - 14, 28, 28, 14, playstation ? L"\u25CB" : L"B", DOWN(MOON));
+	for(int side = 0; side < 2; side++)
+	{
+		float sx = (side ? x + 250 : x + 130) , sy = y + 216;
+		int16_t ax = side ? s->right_x : s->left_x, ay = side ? s->right_y : s->left_y;
+		bool down = side ? DOWN(R3) : DOWN(L3);
+		dot(sx - 36, sy - 36, 72, WHITE(20));
+		stroke_round(sx - 36, sy - 36, 72, 72, 36, 1, WHITE(44));
+		dot(sx - 17 + 19.0f * ax / 32767, sy - 17 + 19.0f * ay / 32767, 34, down ? C_ICE : ax || ay ? C_ACCENT : WHITE(120));
+	}
+	#undef DOWN
+}
+
+static void page_pad(void)
+{
+	Settings *d = &ui.draft;
+	float lx = 24, rx = 468, pw = 428, py = 78, ph = 506;
+	panel(lx, py, pw, ph);
+	panel(rx, py, pw, ph);
+
+	wchar_t name[64];
+	EnterCriticalSection(&g.lock);
+	wcscpy(name, g.pad_name);
+	ChiakiControllerState state = g.pad_now.state;
+	bool playstation = g.pad_now.playstation, ds5 = g.pad_now.ds5;
+	SDL_JoystickPowerLevel power = g.pad_now.power;
+	LeaveCriticalSection(&g.lock);
+	bool here = d->gamepad && name[0], live = g.session_live && g.connected;
+	if(!here)
+		chiaki_controller_state_set_idle(&state);
+
+	float x = lx + 24, w = pw - 48, y = py + 20;
+	heading(L"KOLUN", x, y);
+	y += 30;
+	text(!d->gamepad ? L"Gamepad kapalı" : here ? name : L"Kol bulunamadı", ui.title, x, y, w - 96, 30, C_TEXT, 0, 1);
+	const wchar_t *battery = !here ? NULL : power == SDL_JOYSTICK_POWER_WIRED ? L"Kabloyla bağlı" : power == SDL_JOYSTICK_POWER_FULL ? L"Pil dolu"
+		: power == SDL_JOYSTICK_POWER_MEDIUM ? L"Pil orta" : power == SDL_JOYSTICK_POWER_LOW || power == SDL_JOYSTICK_POWER_EMPTY ? L"Pil az" : NULL;
+	if(battery)
+		text(battery, ui.semi, x + w - 130, y, 130, 30, power == SDL_JOYSTICK_POWER_LOW || power == SDL_JOYSTICK_POWER_EMPTY ? C_AMBER : C_GREEN, 2, 1);
+	y += 30;
+	text(!d->gamepad ? L"Sağdaki anahtarı aç, sonra kolunu bilgisayara bağla" : here ? L"Bir tuşa bas, burada yanar. PS5'in de gördüğü bu"
+		: L"Kabloyla tak veya Bluetooth'tan eşleştir, kendiliğinden görünür", ui.small, x, y, w, 24, C_MUTED, 0, 1);
+	pad_draw(x, y + 38, &state, playstation || !here);
+	if(here && !playstation)
+		text(L"Back + Start: PS tuşu   ·   Back + Y: dokunmatik yüzey", ui.small, x, y + 318, w, 22, C_MUTED, 1, 1);
+	float by = py + ph - 66, bw = (w - 12) / 2;
+	if(pill_button(UI_PAD_SHAKE, L"Titreşimi dene", x, by, bw, 44, false, here && !live))
+		InterlockedExchange(&g.pad_try, PAD_TRY_RUMBLE);
+	if(pill_button(UI_PAD_STIFF, L"Tetikleri dene", x + bw + 12, by, bw, 44, false, here && ds5 && !live && d->pad_triggers))
+		InterlockedExchange(&g.pad_try, PAD_TRY_TRIGGERS);
+	if(mouse_in(x, by, bw, 44))
+		ui.tip = live ? L"Oyun bağlıyken titreşimi oyun yönetir." : L"Kol kısa bir süre titrer. Gücünü sağdan ayarla.";
+	else if(mouse_in(x + bw + 12, by, bw, 44))
+		ui.tip = live ? L"Oyun bağlıyken tetikleri oyun yönetir." : L"DualSense'in L2 ve R2 tuşları 4 saniye sertleşir. Bas ve hisset.";
+
+	x = rx + 24;
+	y = py + 20;
+	heading(L"KOL AYARLARI", x, y);
+	y += 36;
+	plain_switch(UI_GAMEPAD, L"PC'deki gamepad", L"Xbox veya başka bir kolla PS5'i oyna", x, y, w, &d->gamepad);
+	y += 60;
+	plain_switch(UI_PAD_TRIGGERS, L"Uyarlanır tetikler", L"DualSense'in tetikleri oyuna göre sertleşir", x, y, w, &d->pad_triggers);
+	y += 60;
+	plain_switch(UI_SWIPE, L"Dokunmatikte kaydırma", L"DualSense'te basmadan parmakla kaydır", x, y, w, &d->touch_swipe);
+	if(mouse_in(x, y, w, 50))
+		ui.tip = L"Haritayı veya menüyü parmakla kaydırmak için. Açıkken elin değince harita kendiliğinden açılabilir.";
+	y += 62;
+	wchar_t t[32];
+	text(L"Titreşim gücü", ui.semi, x, y, w - 70, 26, C_TEXT, 0, 1);
+	swprintf(t, 32, tr(L"%%%d"), d->pad_rumble);
+	text(t, ui.semi, x + w - 70, y, 70, 26, C_TEXT, 2, 1);
+	bool moved = slider(UI_PAD_RUMBLE, x + 8, y + 26, w - 16, &d->pad_rumble, 0, 200);
+	if(mouse_in(x, y, w, 54))
+		ui.tip = L"Oyunun titreşimini güçlendirir veya hafifletir. %0 kapatır.";
+	y += 62;
+	text(L"Analog ölü bölgesi", ui.semi, x, y, w - 70, 26, C_TEXT, 0, 1);
+	swprintf(t, 32, tr(L"%%%d"), d->pad_dead);
+	text(t, ui.semi, x + w - 70, y, 70, 26, C_TEXT, 2, 1);
+	moved = slider(UI_PAD_DEAD, x + 8, y + 26, w - 16, &d->pad_dead, 0, 30) || moved;
+	if(mouse_in(x, y, w, 54))
+		ui.tip = L"Kamera kendiliğinden dönüyorsa artır. Soldaki analoglar bırakınca ortada gri durmalı.";
+	y += 60;
+	heading(L"DRIFT DÜZELTME", x, y);
+	bool measuring = g.drift == DRIFT_ASKED || g.drift == DRIFT_MEASURING;
+	wchar_t drift[96];
+	if(g.drift_left || g.drift_right)
+		swprintf(drift, 96, tr(L"Düzeltiliyor: sol %%%ld, sağ %%%ld"), (long)g.drift_left, (long)g.drift_right);
+	else
+		wcscpy(drift, tr(L"Düzeltme yok"));
+	text(measuring ? L"Ölçülüyor, analoglara dokunma..." : drift, ui.small, x + 150, y, w - 150, 22, measuring ? C_AMBER : C_MUTED, 2, 1);
+	y += 28;
+	float dw2 = (w - 12) / 2;
+	if(pill_button(UI_DRIFT, L"Ölç ve düzelt", x, y, dw2, 36, false, here && !measuring))
+	{
+		InterlockedExchange(&g.drift, DRIFT_ASKED);
+		set_status(L"Kolu masaya koy ve analoglara dokunma. 3 saniye sürer");
+	}
+	if(mouse_in(x, y, dw2, 36))
+		ui.tip = L"Risksiz: kaymayı ölçer ve uygulama içinde düzeltir. Kolda bir şey değişmez, PS5'e doğrudan bağlıyken işlemez.";
+	if(pill_button(UI_DRIFT_CLEAR, L"Düzeltmeyi kaldır", x + dw2 + 12, y, dw2, 36, false, here && !measuring && (g.drift_left || g.drift_right)))
+		InterlockedExchange(&g.drift, DRIFT_CLEAR);
+	y += 44;
+	if(pill_button(UI_FIX, L"Kolun içine kalıcı yaz (riskli)", x, y, w, 36, false, here && ds5 && !live && !measuring && !g.fix_running))
+		fix_say(FIX_WARN);
+	if(mouse_in(x, y, w, 36))
+		ui.tip = L"Yalnızca kabloyla bağlı DualSense'te. Kolun kendi orta ayarını değiştirir, PS5'te de geçerli olur. Önce uyarıyı oku.";
+
+	if(moved)
+	{
+		// Felt at once while dragging, and written to disk when let go
+		EnterCriticalSection(&g.lock);
+		g.settings.pad_rumble = d->pad_rumble;
+		g.settings.pad_dead = d->pad_dead;
+		LeaveCriticalSection(&g.lock);
+		ui.pad_unsaved = true;
+	}
+	if(ui.pad_unsaved && ui.active != UI_PAD_RUMBLE && ui.active != UI_PAD_DEAD)
+	{
+		ui.pad_unsaved = false;
+		config_set_int("pad_rumble", d->pad_rumble);
+		config_set_int("pad_dead", d->pad_dead);
+	}
+	Settings current = settings_get();
+	if(settings_dirty(d, &current))
+		settings_commit(d);
 }
 
 static void page_pair(void)
@@ -1408,12 +1594,12 @@ static void top_bar(void)
 {
 	GdipFlush(ui.gx, FlushIntentionSync);
 	DrawIconEx(ui.back_dc, S(24), S(18), ui.logo, S(44), S(44), 0, NULL, DI_NORMAL);
-	text(L"PS Stream", ui.title, 76, 18, 104, 44, C_TEXT, 0, 1);
+	text(L"Steadcast", ui.title, 76, 18, 104, 44, C_TEXT, 0, 1);
 
-	static const wchar_t *const names[] = { L"Oynat", L"Ayarlar", L"Eşleştirme" };
-	float x = 182, y = 20, h = 40, w = 106;
+	static const wchar_t *const names[] = { L"Oynat", L"Ayarlar", L"Eşleştirme", L"Gamepad" };
+	float x = 178, y = 20, h = 40, w = 100;
 	float slide = anim(UI_NAV0 + UI_MAX, (float)ui.page);
-	for(int i = 0; i < 3; i++)
+	for(int i = 0; i < PAGE_COUNT; i++)
 	{
 		float bx = x + 4 + i * w;
 		Hit b = hit(UI_NAV0 + i, bx, y + 4, w, h - 8);
@@ -1421,9 +1607,15 @@ static void top_bar(void)
 		if(hover > 0)
 			fill_round(bx, y + 4, w, h - 8, (h - 8) / 2, COLOR((int)(20 * hover), 255, 255, 255));
 	}
-	// The page you're on is white with a bar under it, the others step back, as in the console's menus
-	fill_round(x + 4 + slide * w + w / 2 - 18, y + h - 3, 36, 3, 1.5f, WHITE(245));
-	for(int i = 0; i < 3; i++)
+	// The page you're on is white with a bar under it, the others step back. The bar's ends have the
+	// slant of the cut in the icon's S.
+	float bar = x + 4 + slide * w + w / 2 - 19;
+	GpPointF slanted[4] = { { F(bar + 3), F(y + h - 4) }, { F(bar + 40), F(y + h - 4) }, { F(bar + 37), F(y + h) }, { F(bar), F(y + h) } };
+	GpSolidFill *ice;
+	GdipCreateSolidFill(C_ICE, &ice);
+	GdipFillPolygon(ui.gx, (GpBrush *)ice, slanted, 4, FillModeAlternate);
+	GdipDeleteBrush((GpBrush *)ice);
+	for(int i = 0; i < PAGE_COUNT; i++)
 	{
 		float bx = x + 4 + i * w;
 		Hit b = hit(UI_NAV0 + i, bx, y + 4, w, h - 8);
@@ -1674,7 +1866,7 @@ static void update_screen_draw(void)
 	text(ICON_SYNC, ui.icon, x + 26, y + 26, 48, 48, C_TEXT, 1, 1);
 	text(L"Yeni sürüm geldi!", ui.title, x + 90, y + 26, w - 116, 48, C_TEXT, 0, 1);
 	wchar_t body[256];
-	swprintf(body, 256, tr(L"PS Stream %hs yükleniyor. Bitince uygulama kendiliğinden yeniden açılır, eşleştirmen ve ayarların aynen kalır."), g.update_tag);
+	swprintf(body, 256, tr(L"Steadcast %hs yükleniyor. Bitince uygulama kendiliğinden yeniden açılır, eşleştirmen ve ayarların aynen kalır."), g.update_tag);
 	text(body, ui.body, x + 26, y + 88, w - 52, 60, WHITE(215), 0, 0);
 	int percent = g.update_percent < 0 ? 0 : g.update_percent > 100 ? 100 : (int)g.update_percent;
 	float bx = x + 26, by = y + h - 40, bw = w - 52;
@@ -1690,8 +1882,74 @@ static void update_screen_draw(void)
 		fill_round(bx, by, bw * percent / 100 < 10 ? 10 : bw * percent / 100, 10, 5, C_ACCENT);
 }
 
+// Everything about writing into the pad happens here, step by step, with a way out at each one
+static void fix_draw(LONG state)
+{
+	overlay_dim(NULL);
+	bool warn = state == FIX_WARN;
+	float w = 560, h = warn ? 392 : 250, x = (UI_W - w) / 2, y = (UI_H - h) / 2;
+	overlay_card(x, y, w, h);
+	const wchar_t *title = warn ? L"Dikkat: kolun içine yazılacak" : state == FIX_CORNER ? L"Analogları köşeye it ve bırak" : state == FIX_TRY ? L"Şimdi dene, henüz kaydedilmedi"
+		: state == FIX_SAVED ? L"Kola yazıldı" : state == FIX_RESTORED ? L"Kol eski ayarına döndü" : state == FIX_FAILED ? L"Olmadı" : L"Kolla konuşuluyor...";
+	dot(x + 26, y + 24, 44, warn || state == FIX_FAILED ? COLOR(255, 190, 110, 10) : C_ACCENT);
+	text(state == FIX_SAVED || state == FIX_RESTORED ? ICON_CHECK : warn || state == FIX_FAILED ? L"\uE7BA" : ICON_GAMEPAD, ui.icon, x + 26, y + 24, 44, 44, C_TEXT, 1, 1);
+	text(title, ui.title, x + 84, y + 24, w - 110, 44, C_TEXT, 0, 1);
+	static const wchar_t *const corners[FIX_CORNERS] = { L"sol üst", L"sağ üst", L"sol alt", L"sağ alt" };
+	wchar_t body[512];
+	const wchar_t *error = g.fix_error;
+	if(warn)
+		wcscpy(body, tr(L"Bu işlem DualSense'in kendi orta ayarını kalıcı değiştirir. PS5'te de geçerli olur.\n\n•  Drift aşınmadan olur. Bu ayar onu bir süre gizler, aşınmayı onarmaz.\n•  Analogları daha kötü yapabilir veya kolu bozabilir.\n•  Gerçek bir kolda henüz denemedik. Sorumluluk sende.\n•  Eski ayar saklanır, \"Eski ayara dön\" ile geri yazılabilir. Yine de garanti değil.\n\nBitene kadar kabloyu çıkarma. Önce risksiz olan \"Ölç ve düzelt\"i dene."));
+	else if(state == FIX_CORNER)
+		swprintf(body, 512, tr(L"%ld / 4: İki analoğu birlikte %ls köşeye sonuna kadar it, sonra ikisini de bırak. Kendi kendilerine ortaya dönsünler. Dokunmadan Devam'a bas."), (long)g.fix_corner + 1, tr(corners[g.fix_corner & 3]));
+	else if(state == FIX_TRY)
+		wcscpy(body, tr(L"Yeni ayar şu an yalnızca geçici. Analogları birkaç kez çevirip bırak. Ortaya iyi dönüyorsa kaydet. Kötüyse vazgeç, kol eski ayarıyla açılır."));
+	else if(state == FIX_SAVED)
+		wcscpy(body, tr(L"Yeni orta ayarı kolda saklandı, PS5'te de geçerli. Beğenmezsen aynı yerden eski ayara dönebilirsin."));
+	else if(state == FIX_RESTORED)
+		wcscpy(body, tr(L"İlk yazmadan önceki ayar kola geri yazıldı."));
+	else if(state == FIX_FAILED)
+		wcscpy(body, tr(error ? error : L"Kol cevap vermiyor"));
+	else
+		wcscpy(body, tr(L"Kabloyu çıkarma, analoglara dokunma."));
+	text(body, ui.body, x + 28, y + 84, w - 56, h - 160, WHITE(215), 0, 0);
+	if(warn)
+		text(L"Yöntem: DualShock Calibration GUI, the_al ve katkıda bulunanlar (MIT)", ui.small, x + 28, y + h - 96, w - 56, 20, C_MUTED, 0, 1);
+
+	float by = y + h - 62, bw = 158;
+	bool over = state == FIX_SAVED || state == FIX_RESTORED || state == FIX_FAILED;
+	if(state == FIX_WORKING)
+		return;
+	if(pill_button(UI_FIX_NO, over ? L"Tamam" : L"Vazgeç", x + w - 26 - bw - (over ? 0 : bw + 12), by, bw, 42, over || warn, true))
+	{
+		if(warn || over)
+			fix_say(FIX_NONE);
+		else
+			InterlockedExchange(&g.fix_answer, FIX_ANSWER_CANCEL);
+	}
+	if(!over && pill_button(UI_FIX_GO, warn ? L"Riski alıyorum" : state == FIX_TRY ? L"Kalıcı kaydet" : L"Devam", x + w - 26 - bw, by, bw, 42, !warn, true))
+	{
+		if(warn)
+			fix_start(false);
+		else
+			InterlockedExchange(&g.fix_answer, FIX_ANSWER_GO);
+	}
+	if((warn || state == FIX_FAILED) && pill_button(UI_FIX_OLD, L"Eski ayara dön", x + 26, by, bw, 42, false, true))
+		fix_start(true);
+}
+
+#ifdef PSSTREAM_TEST
+static int test_stepless; // the tour was drawn while it wasn't showing
+#endif
+
 static void tour_draw(void)
 {
+	if(!ui.tour)
+	{
+#ifdef PSSTREAM_TEST
+		test_stepless++;
+#endif
+		return;
+	}
 	int step = ui.tour - 1;
 	RectF spot;
 	bool has_spot = tour_spot(step, &spot);
@@ -1717,14 +1975,14 @@ static void tour_draw(void)
 	overlay_card(x, y, TOUR_W, TOUR_H);
 
 	static const wchar_t *const titles[TOUR_STEPS] = {
-		L"PS Stream'e hoş geldin!", L"Önce PS5'i bir kez tanıt", L"Oyunun sesi bilgisayarda", L"Görüntü ve Discord",
+		L"Steadcast'e hoş geldin!", L"Önce PS5'i bir kez tanıt", L"Oyunun sesi bilgisayarda", L"Görüntü ve Discord",
 		L"İnternetin zayıfsa", L"Ayarlar ve gamepad", L"Hazırsın!",
 	};
 	static const wchar_t *const bodies[TOUR_STEPS] = {
 		L"PS5'indeki oyunun sesini ve görüntüsünü bu bilgisayara getirir. Nasıl kullanılacağını birkaç kısa adımda göstereyim. İstemezsen turu geçebilirsin.",
 		NULL,
 		L"Ses'teki Aç'a bas, oyunun sesi bilgisayardan gelir. PS5 dinlenme modundaysa uygulama onu kendisi uyandırır. Hoparlör simgesi sesi anında kısar.",
-		L"Görüntü'deki Aç'a bas, oyun ayrı bir pencerede açılır. Discord'da yayın yaparken \"PS Stream - Görüntü\" penceresini seç. F11 tam ekran yapar.",
+		L"Görüntü'deki Aç'a bas, oyun ayrı bir pencerede açılır. Discord'da yayın yaparken \"Steadcast - Görüntü\" penceresini seç. F11 tam ekran yapar.",
 		L"Wi-Fi zayıfsa Sadece ses'i ya da En düşük'ü seç. Bağlantı bozulunca uygulama altta seni uyarır ve kaliteyi tek tuşla düşürmeyi önerir.",
 		L"Buradan Xbox kolunla oynamayı, kısayolları ve Windows açılınca başlamayı ayarlarsın. Pencereyi küçültünce uygulama saatin yanına iner.",
 		L"Bu turu istediğin zaman Ayarlar'dan tekrar açabilirsin. İyi oyunlar!",
@@ -1757,6 +2015,77 @@ static void tour_draw(void)
 		tour_step(1);
 }
 
+// Tab goes through the widgets as one reads, row by row, and Shift+Tab goes back
+#define FOCUS_ORDER(i) (floorf(ui.rects[i].Y / 24) * 10000 + ui.rects[i].X)
+static void focus_move(bool back)
+{
+	int best = UI_NONE, edge = UI_NONE;
+	for(int i = 1; i < UI_MAX; i++)
+	{
+		if(!ui.rect_set[i] || i == ui.focus)
+			continue;
+		float at = FOCUS_ORDER(i);
+		if(edge == UI_NONE || (back ? at > FOCUS_ORDER(edge) : at < FOCUS_ORDER(edge)))
+			edge = i;
+		if(ui.focus && (back ? at < FOCUS_ORDER(ui.focus) : at > FOCUS_ORDER(ui.focus))
+			&& (best == UI_NONE || (back ? at > FOCUS_ORDER(best) : at < FOCUS_ORDER(best))))
+			best = i;
+	}
+	ui.focus = best ? best : edge;
+}
+
+// The text fields on the pairing page are windows of their own. They come after the drawn widgets.
+static bool field_next(int from, int step)
+{
+	for(int i = from; i >= 0 && i < 3; i += step)
+		if(IsWindowVisible(ui.edits[i]))
+		{
+			SetFocus(ui.edits[i]);
+			SendMessageW(ui.edits[i], EM_SETSEL, 0, -1);
+			return true;
+		}
+	return false;
+}
+
+static bool focus_key(int vk)
+{
+	if(vk == VK_TAB)
+	{
+		bool back = GetKeyState(VK_SHIFT) < 0;
+		int field = -1, was = ui.focus;
+		HWND at = GetFocus();
+		for(int i = 0; i < 3; i++)
+			field = ui.edits[i] == at ? i : field;
+		if(field >= 0)
+		{
+			if(field_next(field + (back ? -1 : 1), back ? -1 : 1))
+				return true;
+			SetFocus(g.hwnd);
+			ui.focus = UI_NONE;
+		}
+		focus_move(back);
+		// Past the end, or back from the start: the fields' turn
+		bool wrapped = was && (back ? FOCUS_ORDER(ui.focus) >= FOCUS_ORDER(was) : FOCUS_ORDER(ui.focus) <= FOCUS_ORDER(was));
+		if(field < 0 && (wrapped || (!was && back)) && field_next(back ? 2 : 0, back ? -1 : 1))
+			ui.focus = UI_NONE;
+	}
+	else if(ui.focus && (vk == VK_RETURN || vk == VK_SPACE))
+		ui.key_click = ui.focus;
+	else if(ui.focus && (vk == VK_LEFT || vk == VK_RIGHT))
+		ui.key_step = vk == VK_RIGHT ? 1 : -1;
+	else if(ui.focus && vk == VK_ESCAPE)
+		ui.focus = UI_NONE;
+	else
+		return false;
+	ui_frame();
+	if(ui.volume_unsaved)
+	{
+		ui.volume_unsaved = false;
+		config_set_int("volume", settings_get().volume);
+	}
+	return true;
+}
+
 static bool tour_key(int vk)
 {
 	if(!ui.tour)
@@ -1785,6 +2114,10 @@ static void ui_frame(void)
 	if(ui.tour_pending && IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd))
 		tour_start();
 	int passes = 0;
+	g.pad_view = ui.page == PAGE_PAD && IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd);
+#ifdef PSSTREAM_TEST
+	g.pad_view = ui.page == PAGE_PAD;
+#endif
 	do
 	{
 		if(passes)
@@ -1793,19 +2126,27 @@ static void ui_frame(void)
 		ui.tip = NULL;
 		memset(ui.rect_set, 0, sizeof(ui.rect_set));
 		// Under the tour or the update screen, the page is only a picture: it sees no mouse
-		bool modal = ui.tour || g.update_busy;
+		// Looked at once: other threads end the update and the writing. When one did between here and the
+		// drawing, the tour was drawn in its place without a step to show, and the app crashed.
+		bool updating = g.update_busy != 0;
+		LONG fixing = g.fix_state;
+		bool modal = ui.tour || updating || fixing;
+		int key_click = ui.key_click;
 		float mx = ui.mx, my = ui.my;
 		bool press = ui.press, release = ui.release;
 		if(modal)
 		{
 			ui.mx = ui.my = -10000;
 			ui.press = ui.release = false;
+			ui.key_click = ui.key_step = 0;
 		}
 		top_bar();
 		if(ui.page == PAGE_PLAY)
 			page_play();
 		else if(ui.page == PAGE_SETTINGS)
 			page_settings();
+		else if(ui.page == PAGE_PAD)
+			page_pad();
 		else
 			page_pair();
 		status_bar();
@@ -1816,14 +2157,29 @@ static void ui_frame(void)
 			ui.press = press;
 			ui.release = release;
 			ui.tip = NULL;
-			if(g.update_busy)
+			if(updating)
 				update_screen_draw();
+			else if(fixing)
+			{
+				memset(ui.rect_set, 0, sizeof(ui.rect_set)); // Tab stays inside
+				ui.key_click = key_click;
+				fix_draw(fixing);
+			}
 			else
 				tour_draw();
 		}
 		ui.release = false;
 		ui.press = false;
+		ui.key_click = ui.key_step = 0;
 	} while(ui.again && ++passes < 3);
+
+	if(ui.focus && !ui.rect_set[ui.focus])
+		ui.focus = UI_NONE; // it was on another page
+	if(ui.focus && !ui.tour && !g.update_busy)
+	{
+		RectF r = ui.rects[ui.focus];
+		stroke_round(r.X - 4, r.Y - 4, r.Width + 8, r.Height + 8, 14, 2, C_ICE);
+	}
 
 	ui.hot_id = UI_NONE;
 	for(int i = 1; i < UI_MAX; i++)
@@ -1914,13 +2270,21 @@ static bool tray_icon(DWORD action)
 	data.uCallbackMessage = WM_APP_TRAY;
 	data.hIcon = LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1));
 	bool on = g.want_audio || g.want_video;
-	swprintf(data.szTip, 128, L"PS Stream: %ls", tr(!on ? L"Kapalı" : g.connected ? L"PS5 bağlı" : L"Bağlanıyor"));
+	swprintf(data.szTip, 128, L"Steadcast: %ls", tr(!on ? L"Kapalı" : g.connected ? L"PS5 bağlı" : L"Bağlanıyor"));
 	return Shell_NotifyIconW(action, &data) != 0;
 }
 
-// Someone with the window tucked away still needs to know the sound is gone, and why.
+// Someone with the window tucked away still needs to know the sound is gone, and why. Windows only shows a
+// note from an icon next to the clock. A window that was only minimized has none, and up to 1.6.2 its notes
+// were lost, so it gets one for a while. A click on it opens the window.
+#define TRAY_NOTE_ICON_MS 20000
 static void tray_note(const wchar_t *text)
 {
+	if(!ui.in_tray)
+	{
+		ui.note_icon = tray_icon(NIM_ADD) || ui.note_icon;
+		ui.note_icon_at = GetTickCount();
+	}
 	NOTIFYICONDATAW data = { 0 };
 	data.cbSize = sizeof(data);
 	data.hWnd = g.hwnd;
@@ -1928,7 +2292,7 @@ static void tray_note(const wchar_t *text)
 	data.uFlags = NIF_INFO;
 	data.dwInfoFlags = NIIF_NONE | NIIF_NOSOUND;
 	wcsncpy(data.szInfo, tr(text), 255);
-	wcscpy(data.szInfoTitle, L"PS Stream");
+	wcscpy(data.szInfoTitle, L"Steadcast");
 	bool shown = Shell_NotifyIconW(NIM_MODIFY, &data) != 0;
 	CHIAKI_LOGI(&g.log, "Tray note: %s", shown ? "shown" : "failed");
 }
@@ -1995,6 +2359,9 @@ static void connection_watch(void)
 		InterlockedExchange(&g.modem_sent, 0);
 		InterlockedExchange(&g.modem_lost, 0);
 		InterlockedExchange(&g.modem_max_ms, 0);
+		InterlockedExchange(&g.ps5_sent, 0);
+		InterlockedExchange(&g.ps5_lost, 0);
+		InterlockedExchange(&g.ps5_max_ms, 0);
 		// A new connection may be at a quality the Wi-Fi can't carry, and has to be able to say so
 		// even when the last one warned a minute ago
 		if(live)
@@ -2073,11 +2440,15 @@ static void connection_watch(void)
 	char modem[64] = "";
 	if(modem_known)
 		snprintf(modem, sizeof(modem), ", modem ping lost %ld of %ld, slowest %ld ms", (long)modem_lost, (long)modem_sent, (long)modem_max);
+	LONG ps5_sent = InterlockedExchange(&g.ps5_sent, 0), ps5_lost = InterlockedExchange(&g.ps5_lost, 0), ps5_max = InterlockedExchange(&g.ps5_max_ms, 0);
+	char ps5[64] = "";
+	if(ps5_sent >= 10 && g.ps5_answers > 0)
+		snprintf(ps5, sizeof(ps5), ", PS5 ping lost %ld of %ld, slowest %ld ms", (long)ps5_lost, (long)ps5_sent, (long)ps5_max);
 	// The longest wait between sounds tells Wi-Fi bursts apart from a PC that was too busy, and the
 	// signal tells a fading link apart from a crowded one
 	if(lost || drops || ui.loss_peak > 0 || presses)
-		CHIAKI_LOGI(&g.log, "Connection in the last %d s: %d lost frames, %d audio dropouts, packet loss peak %.0f%%, longest sound gap %ld ms%s%s%s%s%s%s%s",
-				WEAK_WINDOW_MS / 1000, lost, drops, ui.loss_peak * 100, (long)gap, caught_up, level, pad, wifi, modem, traffic, IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd) ? "" : ", window hidden");
+		CHIAKI_LOGI(&g.log, "Connection in the last %d s: %d lost frames, %d audio dropouts, packet loss peak %.0f%%, longest sound gap %ld ms%s%s%s%s%s%s%s%s",
+				WEAK_WINDOW_MS / 1000, lost, drops, ui.loss_peak * 100, (long)gap, caught_up, level, pad, wifi, modem, ps5, traffic, IsWindowVisible(g.hwnd) && !IsIconic(g.hwnd) ? "" : ", window hidden");
 	// A new session starts its counts at 0
 	unsigned gaps_all = g.session.stream_connection.frame_gaps, gaps3_all = g.session.stream_connection.frame_gaps3;
 	if(gaps_all < ui.loop_gaps_seen || gaps3_all < ui.loop_gaps3_seen)
@@ -2135,7 +2506,7 @@ static void connection_watch(void)
 		Settings now_settings = settings_get();
 		// The video is often full screen with this window away in the tray
 		if(!long_bad && !loop_now && g.want_video && (!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd)))
-			tray_note(L"Görüntü takılıyor. Kaliteyi düşürmek için PS Stream'i aç");
+			tray_note(L"Görüntü takılıyor. Kaliteyi düşürmek için Steadcast'i aç");
 		LONG moved_at = g.wifi_moved_at;
 		if(long_bad)
 		{
@@ -2156,7 +2527,7 @@ static void connection_watch(void)
 		else if(loop_now)
 		{
 			if(!IsWindowVisible(g.hwnd) || IsIconic(g.hwnd))
-				tray_note(L"Görüntü kare kaybediyor. Kaliteyi yükseltmek için PS Stream'i aç");
+				tray_note(L"Görüntü kare kaybediyor. Kaliteyi yükseltmek için Steadcast'i aç");
 			set_status(L"Görüntü takılıyor: bu kalite PS5'e kayıp kareyi onaracak yer bırakmıyor. \"Kaliteyi yükselt\" daha akıcı yapar");
 		}
 		else if(pc_leg_ok && g.want_video && preset_lower(&now_settings) >= 0)
@@ -2190,8 +2561,16 @@ static void connection_watch(void)
 		ui_frame();
 }
 
+static void note_icon_remove(void)
+{
+	if(ui.note_icon && !ui.in_tray)
+		tray_icon(NIM_DELETE);
+	ui.note_icon = false;
+}
+
 static void tray_enter(void)
 {
+	note_icon_remove();
 	ui.in_tray = tray_icon(NIM_ADD);
 	if(ui.in_tray)
 		ShowWindow(g.hwnd, SW_HIDE);
@@ -2200,6 +2579,7 @@ static void tray_enter(void)
 
 static void tray_leave(void)
 {
+	note_icon_remove();
 	if(ui.in_tray)
 		tray_icon(NIM_DELETE);
 	ui.in_tray = false;
@@ -2260,6 +2640,17 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				SetEvent(g.wake);
 			}
 			return TRUE;
+		case WM_ENDSESSION:
+			// Windows is closing and WM_DESTROY never comes. Without a goodbye the PS5 holds on to the
+			// connection for a while and turns the next one away.
+			if(wp)
+			{
+				g.want_audio = g.want_video = 0;
+				SetEvent(g.wake);
+				for(int i = 0; i < 60 && g.connected; i++)
+					Sleep(50);
+			}
+			return 0;
 		case WM_SIZE:
 			if(wp == SIZE_MINIMIZED && settings_get().tray && !ui.in_tray)
 				tray_enter();
@@ -2282,6 +2673,8 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			if(wp == 1)
 			{
 				connection_watch();
+				if(ui.note_icon && GetTickCount() - ui.note_icon_at >= TRAY_NOTE_ICON_MS)
+					note_icon_remove();
 				if((ui.graph_odd = !ui.graph_odd))
 					graph_sample();
 				// Automatic quality picked another preset when the connection ended
@@ -2391,6 +2784,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 			ui.mx = (float)(short)LOWORD(lp);
 			ui.my = (float)(short)HIWORD(lp);
 			ui.press = true;
+			ui.focus = UI_NONE;
 			ui.capturing = 0;
 			SetFocus(hwnd);
 			SetCapture(hwnd);
@@ -2417,7 +2811,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				capture_hotkey((int)wp);
 				return 0;
 			}
-			if(g.update_busy || (msg == WM_KEYDOWN && tour_key((int)wp)))
+			if(g.update_busy || (msg == WM_KEYDOWN && (tour_key((int)wp) || focus_key((int)wp))))
 				return 0;
 			break;
 		case WM_CTLCOLOREDIT:
@@ -2507,6 +2901,7 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 				config_set_int("win_x", place.rcNormalPosition.left);
 				config_set_int("win_y", place.rcNormalPosition.top);
 			}
+			note_icon_remove();
 			if(ui.in_tray)
 				tray_icon(NIM_DELETE);
 			PostQuitMessage(0);
@@ -2586,7 +2981,7 @@ static void ui_create(HINSTANCE inst)
 	DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 	RECT rect = { 0, 0, S(UI_W), S(UI_H) };
 	AdjustWindowRect(&rect, style, FALSE);
-	g.hwnd = CreateWindowW(wc.lpszClassName, L"PS Stream", style, CW_USEDEFAULT, CW_USEDEFAULT,
+	g.hwnd = CreateWindowW(wc.lpszClassName, L"Steadcast", style, CW_USEDEFAULT, CW_USEDEFAULT,
 			rect.right - rect.left, rect.bottom - rect.top, NULL, NULL, inst, NULL);
 	BOOL dark = TRUE;
 	DwmSetWindowAttribute(g.hwnd, 20, &dark, sizeof(dark));
@@ -2625,6 +3020,7 @@ static void ui_create(HINSTANCE inst)
 
 	edit_cues();
 	devices_load();
+	ui.advanced = config_int("advanced", 1, 0, 1) != 0; // the view last used, all settings at first
 	ui.details = config_int("details", 0, 0, 1) != 0;
 	ui.draft = g.settings;
 	ui.mx = ui.my = -1;
@@ -2663,6 +3059,44 @@ static void test_click(int id)
 	PostMessageW(g.hwnd, WM_LBUTTONDOWN, MK_LBUTTON, pos);
 	PostMessageW(g.hwnd, WM_LBUTTONUP, 0, pos);
 	Sleep(150);
+}
+
+static void test_key(int vk)
+{
+	PostMessageW(g.hwnd, WM_KEYDOWN, vk, 0);
+	Sleep(40);
+}
+
+// Presses Tab until the widget has the focus, as someone without a mouse would
+static bool test_tab_to(int id)
+{
+	for(int i = 0; i < 50 && ui.focus != id; i++)
+		test_key(VK_TAB);
+	return ui.focus == id;
+}
+
+static void test_keyboard(const wchar_t *dir)
+{
+	int volume = settings_get().volume;
+	bool found = test_tab_to(UI_QUICK_VOLUME);
+	test_key(VK_RIGHT);
+	CHIAKI_LOGI(&g.log, "[keyboard] volume slider %s", found && settings_get().volume > volume ? "right" : "WRONG");
+	test_shot(dir, L"keyboard");
+	test_key(VK_LEFT);
+	CHIAKI_LOGI(&g.log, "[keyboard] volume back %s", settings_get().volume == volume ? "right" : "WRONG");
+	found = test_tab_to(UI_AUDIO);
+	test_key(VK_SPACE);
+	bool on = g.want_audio;
+	test_key(VK_SPACE);
+	CHIAKI_LOGI(&g.log, "[keyboard] sound on and off %s", found && on && !g.want_audio ? "right" : "WRONG");
+	found = test_tab_to(UI_NAV0 + PAGE_PAIR);
+	test_key(VK_RETURN);
+	bool there = ui.page == PAGE_PAIR;
+	found = found && test_tab_to(UI_NAV0 + PAGE_PLAY);
+	test_key(VK_RETURN);
+	CHIAKI_LOGI(&g.log, "[keyboard] pages %s", found && there && ui.page == PAGE_PLAY ? "right" : "WRONG");
+	test_key(VK_ESCAPE);
+	Sleep(300);
 }
 
 static DWORD WINAPI ui_test_main(void *arg)
@@ -2768,6 +3202,32 @@ static DWORD WINAPI ui_test_main(void *arg)
 		return 0;
 	}
 	test_shot(dir, L"play_off");
+	test_keyboard(dir);
+	// How it looks with a PS5, without waking the thread that would look for one
+	g.connected_at = GetTickCount();
+	g.want_audio = g.want_video = g.connected = 1;
+	set_status(L"Bağlandı. Görüntü açık");
+	Sleep(500);
+	test_shot(dir, L"play_live");
+	g.want_audio = g.want_video = g.connected = 0;
+	set_status(L"Kapalı. Başlamak için Ses veya Görüntü'ye bas");
+	Sleep(400);
+	// Other threads end an update or the writing into a pad while the window is being drawn
+	for(int i = 0; i < 200; i++)
+	{
+		g.fix_state = i % 2 ? FIX_WORKING : FIX_NONE;
+		g.update_busy = i % 2 == 0;
+		PostMessageW(g.hwnd, WM_APP_STATUS, 0, 0);
+		for(double until = now_ms() + (i * 7 % 80) / 10.0; now_ms() < until;)
+			;
+		g.fix_state = FIX_NONE;
+		g.update_busy = 0;
+		Sleep(5);
+	}
+	Sleep(300);
+	CHIAKI_LOGI(&g.log, "[race] window drawn while an update ended: %s", test_stepless ? "WRONG" : "right");
+	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_NOTE", NULL, 0))
+		tray_note(L"PS5'e bağlandı");
 	test_click(UI_AUDIO);
 	Sleep(800);
 	test_log_status("audio on");
@@ -2875,6 +3335,8 @@ static DWORD WINAPI ui_test_main(void *arg)
 	test_click(UI_DETAILS);
 	Sleep(500);
 	test_click(UI_NAV1);
+	CHIAKI_LOGI(&g.log, "[settings] all of them at first %s", ui.advanced ? "right" : "WRONG");
+	test_click(UI_SIMPLE);
 	test_shot(dir, L"settings");
 	test_click(UI_TRAY);
 	CHIAKI_LOGI(&g.log, "[simple settings] tray=%d applied without a press", settings_get().tray);
@@ -2906,6 +3368,8 @@ static DWORD WINAPI ui_test_main(void *arg)
 	test_click(UI_APPLY);
 	Settings s = settings_get();
 	CHIAKI_LOGI(&g.log, "[applied] res=%d fps=%d kbps=%d", s.res, s.fps, s.kbps);
+	test_click(UI_NAV3);
+	test_shot(dir, L"gamepad_off");
 	test_click(UI_NAV2);
 	test_shot(dir, L"pair_paired");
 	test_click(UI_ACCOUNT_CLEAR);
@@ -2999,7 +3463,7 @@ static DWORD WINAPI demo_main(void *arg)
 			{
 				g.want_video = count % 600 == 300;
 				Sleep(300);
-				CHIAKI_LOGI(&g.log, "Demo at frame %d: video window %s", count, IsWindowVisible(FindWindowW(NULL, tr(L"PS Stream - Görüntü"))) ? "visible" : "not visible");
+				CHIAKI_LOGI(&g.log, "Demo at frame %d: video window %s", count, IsWindowVisible(FindWindowW(NULL, tr(L"Steadcast - Görüntü"))) ? "visible" : "not visible");
 			}
 			// Every way of drawing in turn, while the window changes size
 			char looks[8] = "";
@@ -3016,7 +3480,7 @@ static DWORD WINAPI demo_main(void *arg)
 				// Its own window, as other test copies may be running
 				HWND video = NULL;
 				DWORD owner = 0;
-				while((video = FindWindowExW(NULL, video, NULL, tr(L"PS Stream - Görüntü"))) && GetWindowThreadProcessId(video, &owner) && owner != GetCurrentProcessId())
+				while((video = FindWindowExW(NULL, video, NULL, tr(L"Steadcast - Görüntü"))) && GetWindowThreadProcessId(video, &owner) && owner != GetCurrentProcessId())
 					;
 				if(video && strchr(looks, 'd'))
 					for(int i = 0; i < 12; i++, Sleep(8))
@@ -3193,6 +3657,178 @@ static bool ds5_got(const Uint8 *left, const Uint8 *right, Uint8 power)
 		&& memcmp(fake_ds5.last + 21, left, 11) == 0 && fake_ds5.last[36] == power;
 }
 
+// A made-up DualSense for what is written into it: it holds values that count, others that are stored, and
+// notes any command that isn't one of those the real tool sends
+static struct { Uint8 now[24], stored[24]; bool open, refuse; int samples, stores, restarts, strange; const char *year; } fake_pad;
+
+static bool fake_pad_answer(const Uint8 *s, int n, Uint8 *r)
+{
+	if(r)
+		memset(r, 0, FIX_REPORT);
+	#define IS(...) (n == (int)sizeof((Uint8[]){ __VA_ARGS__ }) && memcmp(s, (Uint8[]){ __VA_ARGS__ }, n) == 0)
+	#define ANSWER(...) memcpy(r, (Uint8[]){ __VA_ARGS__ }, sizeof((Uint8[]){ __VA_ARGS__ }))
+	if(IS(0x20))
+	{
+		r[0] = 0x20;
+		memcpy(r + 1, "Jan 29 ", 7);
+		memcpy(r + 8, fake_pad.year, 4);
+	}
+	else if(IS(0x82, 1, 1, 1))
+	{
+		fake_pad.samples = 0;
+		ANSWER(0x83, 1, 1, 1);
+	}
+	else if(IS(0x82, 3, 1, 1))
+	{
+		fake_pad.samples++;
+		ANSWER(0x83, 1, 1, fake_pad.refuse ? 0xff : 1);
+	}
+	else if(IS(0x82, 2, 1, 1))
+	{
+		fake_pad.now[0] ^= 0x5a;
+		ANSWER(0x83, 1, 1, 2);
+	}
+	else if(IS(0x80, 12, 2))
+	{
+		ANSWER(0x81, 12, 2, 2);
+		memcpy(r + 4, fake_pad.now, 24);
+	}
+	else if(n == 27 && s[0] == 0x80 && s[1] == 12 && s[2] == 1)
+		memcpy(fake_pad.now, s + 3, 24);
+	else if(IS(0x80, 3, 2, 101, 50, 64, 12))
+	{
+		fake_pad.open = true;
+		memcpy(fake_pad.stored, fake_pad.now, 24);
+		fake_pad.stores++;
+		ANSWER(0x81, 3, 2, 2);
+	}
+	else if(IS(0x80, 3, 1))
+	{
+		fake_pad.open = false;
+		ANSWER(0x81, 3, 1, 2);
+	}
+	else if(IS(0x80, 1, 1))
+	{
+		fake_pad.restarts++;
+		memcpy(fake_pad.now, fake_pad.stored, 24);
+	}
+	else
+		fake_pad.strange++;
+	return true;
+}
+
+static bool fix_reached(LONG state)
+{
+	for(int i = 0; i < 100 && g.fix_state != state; i++)
+		Sleep(50);
+	Sleep(200); // until it is drawn, as the clicks go by what was drawn last
+	return g.fix_state == state;
+}
+
+// Through the corners by clicking, up to the question whether to keep it
+static bool fix_to_the_end(void)
+{
+	test_click(UI_FIX);
+	bool ok = fix_reached(FIX_WARN);
+	test_click(UI_FIX_GO);
+	for(int i = 0; i < FIX_CORNERS; i++)
+	{
+		for(int k = 0; k < 100 && !(g.fix_state == FIX_CORNER && g.fix_corner == i); k++)
+			Sleep(50);
+		ok = ok && g.fix_state == FIX_CORNER && g.fix_corner == i;
+		Sleep(100);
+		if(i == 0)
+			test_shot(g.data_dir, L"fix_corner");
+		test_click(UI_FIX_GO);
+	}
+	return ok && fix_reached(FIX_TRY);
+}
+
+static void pad_fix_test(SDL_Joystick *made_up)
+{
+	// Drift: both sticks rest off their middle
+	SDL_JoystickSetVirtualAxis(made_up, 0, 3000);
+	SDL_JoystickSetVirtualAxis(made_up, 1, -2500);
+	SDL_JoystickSetVirtualAxis(made_up, 2, 0);
+	SDL_JoystickSetVirtualAxis(made_up, 3, 0);
+	Sleep(200);
+	bool drifts = g.pad_now.state.left_x > 500;
+	test_click(UI_DRIFT);
+	Sleep(DRIFT_MEASURE_MS + 600);
+	bool rests = !g.pad_now.state.left_x && !g.pad_now.state.left_y;
+	test_shot(g.data_dir, L"gamepad_drift");
+	SDL_JoystickSetVirtualAxis(made_up, 0, 32767);
+	SDL_JoystickSetVirtualAxis(made_up, 1, -2500);
+	Sleep(200);
+	bool full = g.pad_now.state.left_x > 32700;
+	SDL_JoystickSetVirtualAxis(made_up, 0, -32768);
+	Sleep(200);
+	full = full && g.pad_now.state.left_x < -32700;
+	ds5_check("drift measured and taken off, both ends full", drifts && rests && full);
+	SDL_JoystickSetVirtualAxis(made_up, 0, 20000);
+	int kept = pad_drift[0].center[0];
+	Sleep(100);
+	test_click(UI_DRIFT);
+	Sleep(DRIFT_MEASURE_MS + 600);
+	ds5_check("a held stick isn't taken for drift", kept > 2900 && pad_drift[0].center[0] == kept);
+	SDL_JoystickSetVirtualAxis(made_up, 0, 0);
+	SDL_JoystickSetVirtualAxis(made_up, 1, 0);
+	test_click(UI_DRIFT_CLEAR);
+	Sleep(300);
+	ds5_check("drift correction taken off", !pad_drift[0].center[0]);
+
+	Uint8 original[24];
+	for(int i = 0; i < 24; i++)
+		original[i] = (Uint8)(i * 7 + 3);
+	memcpy(fake_pad.now, original, 24);
+	memcpy(fake_pad.stored, original, 24);
+	fake_pad.year = "2024";
+	fake_pad_ask = fake_pad_answer;
+	// Cancelled at the last question: the pad has what it had
+	test_click(UI_FIX);
+	Sleep(200);
+	test_shot(g.data_dir, L"fix_warning");
+	test_click(UI_FIX_NO);
+	ds5_check("warning can be left", g.fix_state == FIX_NONE && !fake_pad.samples);
+	bool asked = fix_to_the_end();
+	bool open_question = !fake_pad.stores;
+	test_shot(g.data_dir, L"fix_try");
+	test_click(UI_FIX_NO);
+	bool left = fix_reached(FIX_NONE);
+	ds5_check("nothing kept without a yes", asked && open_question && left && !fake_pad.stores && fake_pad.restarts == 1 && memcmp(fake_pad.now, original, 24) == 0);
+	// Kept
+	bool there = fix_to_the_end();
+	test_click(UI_FIX_GO);
+	there = there && fix_reached(FIX_SAVED);
+	ds5_check("a new middle kept", there && fake_pad.samples == FIX_CORNERS && fake_pad.stores == 1 && !fake_pad.open && memcmp(fake_pad.stored, original, 24) != 0);
+	test_click(UI_FIX_NO);
+	// And the old one brought back
+	test_click(UI_FIX);
+	test_click(UI_FIX_OLD);
+	bool back = fix_reached(FIX_RESTORED);
+	ds5_check("the old values brought back", back && fake_pad.stores == 2 && !fake_pad.open && memcmp(fake_pad.stored, original, 24) == 0);
+	test_click(UI_FIX_NO);
+	// A pad that says no is started anew, a copy isn't touched
+	fake_pad.refuse = true;
+	fake_pad.restarts = 0;
+	test_click(UI_FIX);
+	test_click(UI_FIX_GO);
+	fix_reached(FIX_CORNER);
+	Sleep(100);
+	test_click(UI_FIX_GO);
+	ds5_check("a refusal changes nothing", fix_reached(FIX_FAILED) && fake_pad.stores == 2 && fake_pad.restarts == 1);
+	test_click(UI_FIX_NO);
+	fake_pad.refuse = false;
+	fake_pad.year = "2034";
+	fake_pad.samples = 0;
+	test_click(UI_FIX);
+	test_click(UI_FIX_GO);
+	ds5_check("a copy isn't written to", fix_reached(FIX_FAILED) && fake_pad.stores == 2 && !fake_pad.samples);
+	test_click(UI_FIX_NO);
+	ds5_check("no command the real tool doesn't send", !fake_pad.strange);
+	fake_pad_ask = NULL;
+}
+
 static DWORD WINAPI ds5_test_main(void *arg)
 {
 	(void)arg;
@@ -3232,13 +3868,39 @@ static DWORD WINAPI ds5_test_main(void *arg)
 	desc.nbuttons = 15;
 	desc.vendor_id = 0x054c;
 	desc.product_id = 0x0ce6;
-	desc.name = "DualSense test";
+	desc.name = "DualSense";
 	desc.SendEffect = fake_ds5_effect;
 	desc.Rumble = fake_ds5_rumble;
 	desc.SetLED = fake_ds5_light;
 	ds5_check("made-up DualSense", SDL_JoystickAttachVirtualEx(&desc) >= 0);
 	Sleep(1500);
 	ds5_check("nothing sent without a session", fake_ds5.sent == 0);
+	g.pad_try = PAD_TRY_TRIGGERS;
+	Sleep(400);
+	static const Uint8 push[11] = { 0x01, 50, 220 };
+	ds5_check("triggers tried without a session", ds5_got(push, push, 0));
+	Sleep(PAD_TRY_TRIGGERS_MS);
+	ds5_check("and let go again", ds5_got(off, off, 0));
+	LONG shaken = fake_ds5.rumbles;
+	g.pad_try = PAD_TRY_RUMBLE;
+	Sleep(300);
+	ds5_check("vibration tried without a session", fake_ds5.rumbles > shaken);
+	// The page shows what is held
+	SDL_Joystick *made_up = SDL_JoystickFromInstanceID(SDL_JoystickGetDeviceInstanceID(0));
+	SDL_JoystickSetVirtualButton(made_up, 0, 1);
+	SDL_JoystickSetVirtualAxis(made_up, 0, 24000);
+	SDL_JoystickSetVirtualAxis(made_up, 4, 12000);
+	test_click(UI_NAV3);
+	Sleep(300);
+	test_shot(g.data_dir, L"gamepad");
+	EnterCriticalSection(&g.lock);
+	bool seen = g.pad_now.ds5 && g.pad_now.state.buttons == CHIAKI_CONTROLLER_BUTTON_CROSS && g.pad_now.state.left_x > 20000 && g.pad_now.state.l2_state > 100;
+	LeaveCriticalSection(&g.lock);
+	ds5_check("the gamepad page follows the pad", seen);
+	SDL_JoystickSetVirtualButton(made_up, 0, 0);
+	SDL_JoystickSetVirtualAxis(made_up, 4, -32768);
+	pad_fix_test(made_up);
+	fake_ds5.sent = 0;
 
 	g.test_pad_live = 1;
 	Sleep(500);
@@ -3296,6 +3958,15 @@ static DWORD WINAPI ds5_test_main(void *arg)
 	chiaki_controller_state_set_idle(&st);
 	pad_touch_set(fingers, true, &st);
 	ds5_check("a swipe with the setting on", st.touches[0].id >= 0);
+
+	int sx, sy;
+	pad_stick(1500, -400, 5, &sx, &sy);
+	bool rests = !sx && !sy;
+	pad_stick(32767, 0, 5, &sx, &sy);
+	bool full = sx >= 32766;
+	pad_stick(1700, 0, 5, &sx, &sy);
+	ds5_check("a stick's dead zone", rests && full && sx > 0 && sx < 200);
+	ds5_check("vibration strength", pad_strength(255, 200) == 65535 && pad_strength(100, 50) == 12850 && pad_strength(255, 0) == 0);
 
 	// A second of vibration, then a burst of half a second at once, as after a gap
 	bool device = haptics_dev != 0;
@@ -3540,7 +4211,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	swprintf(g.config_path, MAX_PATH, L"%ls\\config.ini", dir);
 	log_open(false);
 	chiaki_log_init(&g.log, CHIAKI_LOG_ALL & ~CHIAKI_LOG_VERBOSE & ~CHIAKI_LOG_DEBUG, log_cb, NULL);
-	CHIAKI_LOGI(&g.log, "==== PS Stream %s started%s ====", APP_VERSION, g.relaunched ? " after an update" : "");
+	CHIAKI_LOGI(&g.log, "==== Steadcast %s started%s ====", APP_VERSION, g.relaunched ? " after an update" : "");
 
 	chiaki_lib_init();
 	curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -3675,7 +4346,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	while(GetMessageW(&msg, NULL, 0, 0) > 0)
 	{
 		// While assigning a hotkey, keys like Esc and Tab must reach the window instead of the dialog logic
-		if(!ui.capturing && !ui.tour && !g.update_busy && IsDialogMessageW(g.hwnd, &msg))
+		bool own_key = msg.message == WM_KEYDOWN && (msg.hwnd == g.hwnd || msg.wParam == VK_TAB);
+		if(own_key && msg.hwnd != g.hwnd && !ui.capturing && !ui.tour && !g.update_busy && focus_key((int)msg.wParam))
+			continue;
+		if(!own_key && !ui.capturing && !ui.tour && !g.update_busy && IsDialogMessageW(g.hwnd, &msg))
 			continue;
 		TranslateMessage(&msg);
 		DispatchMessageW(&msg);
@@ -3692,6 +4366,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 			update_finish();
 		ExitProcess(0);
 	}
+	for(int i = 0; i < 40 && g.fix_running; i++)
+		Sleep(50); // a pad being written to is started anew first
 	WaitForSingleObject(gamepad_thread, 2000);
 	SDL_Quit();
 	curl_global_cleanup();

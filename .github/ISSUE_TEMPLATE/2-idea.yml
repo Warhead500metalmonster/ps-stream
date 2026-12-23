@@ -1,5 +1,5 @@
 name: Bir fikir öner / Suggest an idea
-description: PS Stream'de olmasını istediğin şey / Something you'd like PS Stream to do
+description: Steadcast'te olmasını istediğin şey / Something you'd like Steadcast to do
 labels: ["enhancement"]
 body:
   - type: markdown

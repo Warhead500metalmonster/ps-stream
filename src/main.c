@@ -1,4 +1,4 @@
-// PS Stream: PS5 Remote Play client with independently switchable audio and video.
+// Steadcast: PS5 Remote Play client with independently switchable audio and video.
 // Linked against chiaki-lib, so the combined work is AGPL-3.0 (see chiaki-ng's COPYING).
 
 #define SDL_MAIN_HANDLED
@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "1.6.2"
+#define APP_VERSION "2.0.0"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -164,6 +164,7 @@
 // 2026-11-27 to 12-22 the longest that ended by itself took 7.9 s; the 7 that reached 15 s never did.
 #define STALL_MS 10000
 #define AUDIO_REOPEN_MS 2000
+#define AUDIO_CHOSEN_LOOK_MS 3000
 #define AUDIO_SLOW_BELOW_MS 40
 // How far over the limit a backlog may be and still be caught up by playing faster
 #define AUDIO_FAST_MAX_MS 250
@@ -201,7 +202,7 @@ enum {
 	WM_APP_STATUS = WM_APP + 1, WM_APP_VIDEO_CLOSED, WM_APP_PAIRED, WM_APP_ALL_OFF, WM_APP_TEST_SHOT, WM_APP_LOGIN, WM_APP_TRAY, WM_APP_HOST_CHANGED
 };
 
-enum { PAGE_PLAY, PAGE_SETTINGS, PAGE_PAIR };
+enum { PAGE_PLAY, PAGE_SETTINGS, PAGE_PAIR, PAGE_PAD, PAGE_COUNT };
 
 typedef struct {
 	const wchar_t *name;
@@ -226,6 +227,9 @@ typedef struct {
 	int vivid; // 0 to 100, depth in light, texture and colour
 	int auto_quality; // pick the next connection's quality from how the last one went
 	int volume, buffer_ms, loss_pct, reconnect, wifi_opt, autostart_audio, win_start, tray, auto_wake, gamepad;
+	int pad_rumble; // percent of the vibration the PS5 asks for
+	int pad_dead; // percent of a stick's way around its middle that counts as let go
+	int pad_triggers; // the DualSense's adaptive triggers follow the game
 	int touch_swipe; // fingers count on the touchpad without pressing it
 	int hotkey_audio, hotkey_video, hotkey_mute; // HKM_GETHOTKEY format
 	char device[256]; // empty is the system default
@@ -310,6 +314,9 @@ static struct {
 	volatile LONG pad_presses; // gamepad presses sent since the last connection report
 	// Pings to the modem since the last connection report: the PC's own Wi-Fi leg, apart from the PS5's
 	volatile LONG modem_sent, modem_lost, modem_max_ms;
+	// The same to the PS5, over both legs. Up to 1.6.2 its side was only guessed from the PC's being fine.
+	volatile LONG ps5_sent, ps5_lost, ps5_max_ms, ps5_answers;
+	volatile LONG ps5_ping_ms; // the last one, -1 without an answer yet
 	volatile LONG modem_answers; // replies this session; a modem that never answers says nothing either way
 	volatile LONG audio_gap_max; // longest wait between two sounds since the last connection report
 	volatile LONG audio_dropouts, video_fps10, video_lost_total, ps5_standby;
@@ -334,6 +341,13 @@ static struct {
 	volatile LONG haptics_logged; // the first DualSense vibration of a session was logged
 	CRITICAL_SECTION pad_lock, sdl_lock;
 	wchar_t pad_name[64];
+	// What the gamepad page shows, guarded by `lock`
+	struct { ChiakiControllerState state; bool playstation, ds5; SDL_JoystickPowerLevel power; } pad_now;
+	volatile LONG pad_view; // that page is showing, so the pad is read often without a session too
+	volatile LONG drift, drift_left, drift_right; // DRIFT_*, and how far the sticks are corrected, in percent
+	volatile LONG fix_state, fix_answer, fix_corner, fix_running; // writing a new middle into a DualSense, FIX_*
+	const wchar_t *fix_error;
+	volatile LONG pad_try; // PAD_TRY_*, asked for on that page
 	int regist_tries;
 	volatile LONG update_ready, update_busy, update_failed, update_restart;
 	volatile LONG update_percent; // download progress for the update screen, 100 while unpacking
@@ -520,6 +534,7 @@ static void log_cb(ChiakiLogLevel level, const char *msg, void *user)
 // audio_lock, so the device is never swapped or closed while sound is being queued to it.
 static SRWLOCK audio_lock = SRWLOCK_INIT;
 static volatile LONG audio_opening, audio_open_again;
+static volatile LONG audio_stand_in; // the chosen device wasn't there, and Windows' default plays instead
 
 static void audio_open_now(void)
 {
@@ -532,8 +547,10 @@ static void audio_open_now(void)
 	want.channels = channels;
 	want.samples = 512;
 	SDL_AudioDeviceID dev = SDL_OpenAudioDevice(s.device[0] ? s.device : NULL, 0, &want, NULL, 0);
-	if(!dev && s.device[0])
+	bool stand_in = !dev && s.device[0];
+	if(stand_in)
 		dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+	InterlockedExchange(&audio_stand_in, stand_in && dev);
 	if(!dev)
 		CHIAKI_LOGE(&g.log, "Audio device failed: %s", SDL_GetError());
 	AcquireSRWLockExclusive(&audio_lock);
@@ -556,6 +573,25 @@ static void audio_open_now(void)
 		SDL_CloseAudioDevice(old);
 	if(dev)
 		CHIAKI_LOGI(&g.log, "Audio device open: %u Hz, %u channels, in %lu ms", rate, channels, (unsigned long)(GetTickCount() - started));
+}
+
+// A headset that was off when the sound started, and is there now
+static void audio_chosen_back(void)
+{
+	if(!audio_stand_in || audio_opening)
+		return;
+	Settings s = settings_get();
+	for(int i = SDL_GetNumAudioDevices(0) - 1; i >= 0 && s.device[0]; i--)
+	{
+		const char *name = SDL_GetAudioDeviceName(i, 0);
+		if(name && strcmp(name, s.device) == 0)
+		{
+			CHIAKI_LOGI(&g.log, "The chosen sound device is back, moving the sound to it");
+			InterlockedExchange(&audio_stand_in, 0);
+			g.audio_reopen = 1;
+			return;
+		}
+	}
 }
 
 static DWORD WINAPI audio_open_main(void *arg)
@@ -1832,6 +1868,23 @@ static int screen_room(HWND hwnd, double stream_fps)
 #define FG_GAP_PICTURES 2.5
 #define FG_CAPPED_REST_MS 300000.0
 
+// A driver update, a driver that crashed or a card that was switched off takes the graphics device away for good:
+// nothing decodes or draws on it again. The picture stood still then until the app was restarted.
+#define GPU_LOST_CHECK_MS 500
+#define GPU_LOST_ASK_MS 3000
+static bool video_device_lost(void)
+{
+#ifdef PSSTREAM_TEST
+	static int looked;
+	if(GetEnvironmentVariableW(L"PSSTREAM_TEST_GPU_LOST", NULL, 0) && ++looked > 6)
+		return true;
+#endif
+	if(!g.decoder.hw_device_ctx)
+		return false;
+	AVHWDeviceContext *device = (AVHWDeviceContext *)g.decoder.hw_device_ctx->data;
+	return device->type == AV_HWDEVICE_TYPE_D3D11VA && ID3D11Device_GetDeviceRemovedReason(((AVD3D11VADeviceContext *)device->hwctx)->device) != S_OK;
+}
+
 static DWORD WINAPI video_thread_main(void *arg)
 {
 	(void)arg;
@@ -1846,7 +1899,7 @@ static DWORD WINAPI video_thread_main(void *arg)
 	}
 	SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
 	char title[128];
-	WideCharToMultiByte(CP_UTF8, 0, tr(L"PS Stream - Görüntü"), -1, title, sizeof(title), NULL, NULL);
+	WideCharToMultiByte(CP_UTF8, 0, tr(L"Steadcast - Görüntü"), -1, title, sizeof(title), NULL, NULL);
 	// Back where it was last time, so a Discord layout doesn't have to be redone
 	int win_x = config_int("video_x", 99999, -32768, 32767), win_y = config_int("video_y", 99999, -32768, 32767);
 	POINT win_corner = { win_x + 40, win_y + 40 };
@@ -1904,8 +1957,24 @@ static DWORD WINAPI video_thread_main(void *arg)
 	int fg_short = 0; // and in which more than one between every two didn't fit
 	int fg_behind = 0; // and in which a slow card left out more than a quarter
 	int stat_made = 0;
+	bool lost_device = false;
+	double lost_checked_at = 0, lost_asked_at = -1e9;
 	while((renderer || on_gpu) && !g.video_stop)
 	{
+		if(!lost_device && now_ms() - lost_checked_at >= GPU_LOST_CHECK_MS)
+		{
+			lost_checked_at = now_ms();
+			lost_device = video_device_lost();
+			if(lost_device)
+				CHIAKI_LOGW(&g.log, "The graphics driver was reset, connecting again to get the picture back");
+		}
+		// Asked again until it happens, as a request made before the PS5 answered counts for nothing
+		if(lost_device && now_ms() - lost_asked_at >= GPU_LOST_ASK_MS)
+		{
+			lost_asked_at = now_ms();
+			InterlockedExchange(&g.restart_wanted, 1);
+			SetEvent(g.wake);
+		}
 		// Frames going in with no picture coming out: ask the PS5 for a fresh picture to start from,
 		// and again every so often until one shows
 		LONG fed = g.frames_fed;
@@ -1959,6 +2028,17 @@ static DWORD WINAPI video_thread_main(void *arg)
 		{
 			fg_capped_at = 0; // switched off and on again tries anew
 			fg_most = FG_MADE_MAX;
+			if(fg_failed)
+			{
+				if(fg_open)
+				{
+					gpu.hw->lock(gpu.hw->lock_ctx);
+					framegen_close(&fg);
+					gpu.hw->unlock(gpu.hw->lock_ctx);
+				}
+				fg_open = fg_failed = false;
+				made = NULL;
+			}
 		}
 		else if(fg_capped_at && now_ms() - fg_capped_at > FG_CAPPED_REST_MS)
 			fg_capped_at = 0;
@@ -2209,6 +2289,9 @@ static DWORD WINAPI video_thread_main(void *arg)
 				av_frame_free(&f);
 			}
 		}
+		// Nobody sees a hidden window, and showing it draws anew. On a lost device drawing can only fail.
+		if(!show_window || lost_device)
+			dirty = false;
 		if(dirty && on_gpu)
 		{
 			double t0 = now_ms();
@@ -2221,7 +2304,7 @@ static DWORD WINAPI video_thread_main(void *arg)
 			if(fresh && !gpu.wdev)
 				test_picture_shown();
 #endif
-			if(last && !gpu_draw(&gpu, last, made, fresh))
+			if(last && !gpu_draw(&gpu, last, made, fresh) && !(lost_device = video_device_lost()))
 			{
 				// Some drivers can't run the video processor; a black window would be worse than the copy
 				CHIAKI_LOGW(&g.log, "Drawing video on the GPU failed, drawing it with SDL instead");
@@ -2419,6 +2502,7 @@ static void video_stop(void)
 #define PAD_MAX 8
 #define PAD_POLL_MS 4
 #define PAD_IDLE_POLL_MS 100
+#define PAD_VIEW_POLL_MS 8
 #define PAD_CHORD_DELAY_MS 120
 #define PAD_RUMBLE_MS 1000
 #define PAD_MAX_NAME 64
@@ -2457,6 +2541,8 @@ static void pad_set_name(const char *name)
 		swprintf(text, 128, tr(L"Gamepad bağlandı: %ls"), wide);
 		set_status(text);
 	}
+	else if(g.session_live && g.connected && settings_get().gamepad)
+		set_status(L"Gamepad'in bağlantısı koptu. Pili bitmiş veya kablosu çıkmış olabilir");
 	else
 		PostMessageW(g.hwnd, WM_APP_STATUS, 0, 0);
 }
@@ -2496,6 +2582,23 @@ static int16_t pad_stronger(int16_t a, int b)
 	if(b < -32767)
 		b = -32767;
 	return abs(b) > abs(a) ? (int16_t)b : a;
+}
+
+// A stick that is let go rests a little off its middle, more so the older it is, and the camera then turned by
+// itself. The part around the middle counts as nothing, and the way from its edge out is stretched to the
+// whole, so slow turns stay possible and full is still full.
+static void pad_stick(int x, int y, int dead_percent, int *out_x, int *out_y)
+{
+	double length = sqrt((double)x * x + (double)y * y), dead = 32767.0 * dead_percent / 100;
+	double scale = length <= dead ? 0 : (length - dead) / (32767 - dead) * 32767 / length;
+	*out_x = (int)(x * scale);
+	*out_y = (int)(y * scale);
+}
+
+static Uint16 pad_strength(LONG value, int percent)
+{
+	LONG v = value * 257 * percent / 100;
+	return (Uint16)(v > 65535 ? 65535 : v < 0 ? 0 : v);
 }
 
 // Xbox pads hide their guide button from programs, and most have no touchpad, so button pairs stand in:
@@ -2700,11 +2803,12 @@ static bool ds5_send(SDL_GameController *pad)
 {
 	static const Uint8 off[11] = { DS5_TRIGGER_OFF };
 	Ds5Effects e = { 0 };
+	bool wanted = settings_get().pad_triggers != 0;
 	e.enable1 = 0x04 | 0x08; // both triggers, and nothing else, so the light and a running rumble stay as they are
 	e.enable2 = 0x40; // the power byte
 	AcquireSRWLockShared(&ds5_lock);
-	memcpy(e.left_trigger, ds5_triggers_off ? off : ds5_left, 11);
-	memcpy(e.right_trigger, ds5_triggers_off ? off : ds5_right, 11);
+	memcpy(e.left_trigger, ds5_triggers_off || !wanted ? off : ds5_left, 11);
+	memcpy(e.right_trigger, ds5_triggers_off || !wanted ? off : ds5_right, 11);
 	e.power = ds5_power;
 	ReleaseSRWLockShared(&ds5_lock);
 	return SDL_GameControllerSendEffect(pad, &e, sizeof(e)) == 0;
@@ -2748,6 +2852,7 @@ static bool haptics_play(const uint8_t *buf, size_t count)
 	static int16_t out[HAPTICS_PIECE_MAX * HAPTICS_UP * 4];
 	static const int16_t lead[HAPTICS_LEAD_MS * 48 * 4];
 	bool playing = false;
+	int percent = settings_get().pad_rumble;
 	AcquireSRWLockExclusive(&haptics_lock);
 	if(haptics_dev && count <= HAPTICS_PIECE_MAX && SDL_GetAudioDeviceStatus(haptics_dev) != SDL_AUDIO_STOPPED)
 	{
@@ -2756,7 +2861,15 @@ static bool haptics_play(const uint8_t *buf, size_t count)
 		if(!queued)
 			SDL_QueueAudio(haptics_dev, lead, sizeof(lead));
 		if(queued <= HAPTICS_QUEUE_MAX_MS * HAPTICS_BYTES_PER_MS)
-			SDL_QueueAudio(haptics_dev, out, (Uint32)(haptics_make(buf, count, haptics_last, out) * sizeof(int16_t)));
+		{
+			size_t made = haptics_make(buf, count, haptics_last, out);
+			for(size_t i = 0; i < made && percent != 100; i++)
+			{
+				int v = out[i] * percent / 100;
+				out[i] = (int16_t)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+			}
+			SDL_QueueAudio(haptics_dev, out, (Uint32)(made * sizeof(int16_t)));
+		}
 	}
 	ReleaseSRWLockExclusive(&haptics_lock);
 	return playing;
@@ -2949,6 +3062,11 @@ static void pad_light_and_battery(SDL_GameController **pads, bool live, bool fre
 	static DWORD looked_at;
 	static SDL_JoystickPowerLevel had[PAD_MAX];
 	bool started = live && !was_live;
+	// The game's colour stayed on after the session. This is the blue the pad starts with.
+	if(was_live && !live && g.pad_light)
+		for(int i = 0; i < PAD_MAX; i++)
+			if(pads[i] && SDL_GameControllerHasLED(pads[i]))
+				SDL_GameControllerSetLED(pads[i], 0, 0, 64);
 	was_live = live;
 	LONG light = g.pad_light;
 	if((InterlockedExchange(&g.pad_light_new, 0) || started || fresh) && live && light)
@@ -2958,6 +3076,13 @@ static void pad_light_and_battery(SDL_GameController **pads, bool live, bool fre
 	if(!fresh && GetTickCount() - looked_at < 5000)
 		return;
 	looked_at = GetTickCount();
+	SDL_JoystickPowerLevel shown = SDL_JOYSTICK_POWER_UNKNOWN;
+	for(int i = PAD_MAX - 1; i >= 0; i--)
+		if(pads[i])
+			shown = SDL_JoystickCurrentPowerLevel(SDL_GameControllerGetJoystick(pads[i]));
+	EnterCriticalSection(&g.lock);
+	g.pad_now.power = shown;
+	LeaveCriticalSection(&g.lock);
 	for(int i = 0; i < PAD_MAX; i++)
 	{
 		SDL_JoystickPowerLevel now = pads[i] ? SDL_JoystickCurrentPowerLevel(SDL_GameControllerGetJoystick(pads[i])) : SDL_JOYSTICK_POWER_UNKNOWN;
@@ -2969,6 +3094,60 @@ static void pad_light_and_battery(SDL_GameController **pads, bool live, bool fre
 		}
 		had[i] = now;
 	}
+}
+
+static void hex_encode(const uint8_t *in, size_t n, char *out);
+static bool hex_decode(const char *in, uint8_t *out, size_t n);
+static void config_read(const wchar_t *section, const char *key, char *buf, DWORD size);
+static void config_write(const wchar_t *section, const char *key, const char *value);
+#include "pad_fix.c"
+
+// Vibration and triggers tried on the gamepad page, without a PS5
+enum { PAD_TRY_NONE, PAD_TRY_RUMBLE, PAD_TRY_TRIGGERS };
+#define PAD_TRY_RUMBLE_MS 700
+#define PAD_TRY_TRIGGERS_MS 4000
+static void pad_try_run(SDL_GameController **pads, bool in_session, bool stop)
+{
+	static DWORD stiff_since;
+	static bool stiff;
+	LONG wanted = InterlockedExchange(&g.pad_try, PAD_TRY_NONE);
+	if(stiff && (stop || in_session || GetTickCount() - stiff_since >= PAD_TRY_TRIGGERS_MS))
+	{
+		stiff = false;
+		ds5_reset();
+	}
+	if(stop || in_session)
+		return;
+	Uint16 strength = pad_strength(180, settings_get().pad_rumble);
+	for(int i = 0; i < PAD_MAX && wanted == PAD_TRY_RUMBLE; i++)
+		if(pads[i])
+			SDL_GameControllerRumble(pads[i], strength, strength, PAD_TRY_RUMBLE_MS);
+	if(wanted == PAD_TRY_TRIGGERS)
+	{
+		// Kind 1 pushes back from a place on the way on, with a strength
+		static const Uint8 push[10] = { 50, 220 };
+		stiff = true;
+		stiff_since = GetTickCount();
+		ds5_triggers_set(0x01, push, 0x01, push);
+	}
+}
+
+// Shows the page what the pad does, at most about 60 times a second
+static void pad_show(const ChiakiControllerState *state, bool playstation, bool ds5)
+{
+	static DWORD posted_at;
+	if(GetTickCount() - posted_at < 15)
+		return;
+	EnterCriticalSection(&g.lock);
+	bool same = chiaki_controller_state_equals(&g.pad_now.state, (ChiakiControllerState *)state) && g.pad_now.playstation == playstation && g.pad_now.ds5 == ds5;
+	g.pad_now.state = *state;
+	g.pad_now.playstation = playstation;
+	g.pad_now.ds5 = ds5;
+	LeaveCriticalSection(&g.lock);
+	if(same || !g.pad_view)
+		return;
+	posted_at = GetTickCount();
+	PostMessageW(g.hwnd, WM_APP_STATUS, 0, 0);
 }
 
 static DWORD WINAPI gamepad_main(void *arg)
@@ -2986,7 +3165,11 @@ static DWORD WINAPI gamepad_main(void *arg)
 		{
 			if(sdl_on)
 			{
+				pad_try_run(pads, false, true);
 				ds5_update(pads, false, false);
+				ChiakiControllerState idle;
+				chiaki_controller_state_set_idle(&idle);
+				pad_show(&idle, false, false);
 				for(int i = 0; i < PAD_MAX; i++)
 					if(pads[i])
 						SDL_GameControllerClose(pads[i]);
@@ -3012,6 +3195,12 @@ static DWORD WINAPI gamepad_main(void *arg)
 			// pad gets its XInput slot a moment later, so one plugged in or turned on while the app ran
 			// was never found. SDL's own thread checks the slots every second.
 			SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "1");
+			// On Bluetooth a DualSense and a DualShock 4 start in a plain mode that knows no triggers, light,
+			// touchpad or rumble, and SDL only takes them out of it when asked to
+			SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
+			SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS4_RUMBLE, "1");
+			// By place, not by letter: a Nintendo pad has A where the PS5 has its circle
+			SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
 			EnterCriticalSection(&g.sdl_lock);
 			bool ok = SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) == 0;
 			LeaveCriticalSection(&g.sdl_lock);
@@ -3064,6 +3253,8 @@ static DWORD WINAPI gamepad_main(void *arg)
 					pads[i] = SDL_GameControllerOpen(index);
 					fresh = true;
 					pad_known[i] = known_pad;
+					if(pads[i])
+						drift_load(i, pads[i]);
 					if(!pads[i])
 					{
 						open_failed_at = GetTickCount();
@@ -3080,7 +3271,8 @@ static DWORD WINAPI gamepad_main(void *arg)
 		ChiakiControllerState state;
 		chiaki_controller_state_set_idle(&state);
 		const char *name = "";
-		bool chords = true;
+		bool chords = true, ds5 = false;
+		int dead = settings_get().pad_dead;
 		for(int i = 0; i < PAD_MAX; i++)
 		{
 			SDL_GameController *pad = pads[i];
@@ -3100,30 +3292,48 @@ static DWORD WINAPI gamepad_main(void *arg)
 			}
 			if(pad_is_playstation(pad))
 				chords = false;
+			ds5 = ds5 || pad_is_ds5(pad);
 			pad_map_buttons(pad, &state.buttons);
 			int l2 = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT) >> 7;
 			int r2 = SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT) >> 7;
 			state.l2_state = l2 > state.l2_state ? (uint8_t)l2 : state.l2_state;
 			state.r2_state = r2 > state.r2_state ? (uint8_t)r2 : state.r2_state;
-			state.left_x = pad_stronger(state.left_x, SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTX));
-			state.left_y = pad_stronger(state.left_y, SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_LEFTY));
-			state.right_x = pad_stronger(state.right_x, SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTX));
-			state.right_y = pad_stronger(state.right_y, SDL_GameControllerGetAxis(pad, SDL_CONTROLLER_AXIS_RIGHTY));
+			int sx, sy, axes[4];
+			pad_axes(pad, axes);
+			for(int k = 0; k < 4; k++)
+				axes[k] = drift_apply(axes[k], pad_drift[i].center[k]);
+			pad_stick(axes[0], axes[1], dead, &sx, &sy);
+			state.left_x = pad_stronger(state.left_x, sx);
+			state.left_y = pad_stronger(state.left_y, sy);
+			pad_stick(axes[2], axes[3], dead, &sx, &sy);
+			state.right_x = pad_stronger(state.right_x, sx);
+			state.right_y = pad_stronger(state.right_y, sy);
 		}
+		drift_update(pads);
+		drift_show(pads);
 		pad_apply_chords(&state.buttons, chords);
 		pad_touch(pads, &state);
 		pad_set_name(name);
+		pad_show(&state, !chords, ds5);
 
 		bool in_session = g.session_live && g.connected;
 #ifdef PSSTREAM_TEST
 		in_session = in_session || g.test_pad_live;
 #endif
+		pad_try_run(pads, in_session, false);
+		static int triggers_were = 1;
+		if(settings_get().pad_triggers != triggers_were)
+		{
+			triggers_were = !triggers_were;
+			ds5_changed = 1;
+		}
 		ds5_update(pads, in_session, fresh);
 		pad_light_and_battery(pads, in_session, fresh);
+		int percent = settings_get().pad_rumble;
 		if(InterlockedExchange(&g.rumble_new, 0))
 			for(int i = 0; i < PAD_MAX; i++)
 				if(pads[i])
-					SDL_GameControllerRumble(pads[i], (Uint16)(g.rumble_left * 257), (Uint16)(g.rumble_right * 257), g.rumble_ms ? (Uint32)g.rumble_ms : PAD_RUMBLE_MS);
+					SDL_GameControllerRumble(pads[i], pad_strength(g.rumble_left, percent), pad_strength(g.rumble_right, percent), g.rumble_ms ? (Uint32)g.rumble_ms : PAD_RUMBLE_MS);
 
 		// The session can end at any moment, and the library rejects a repeat of the same state itself
 		bool live = false, sender = false;
@@ -3155,8 +3365,9 @@ static DWORD WINAPI gamepad_main(void *arg)
 					CHIAKI_LOGW(&g.log, "Gamepad press not sent: this connection has no controller on the PS5");
 			}
 		}
-		SDL_Delay(live ? PAD_POLL_MS : PAD_IDLE_POLL_MS);
+		SDL_Delay(live ? PAD_POLL_MS : g.pad_view ? PAD_VIEW_POLL_MS : PAD_IDLE_POLL_MS);
 	}
+	pad_try_run(pads, false, true);
 	ds5_update(pads, false, false);
 	for(int waited = 0; haptics_opening && waited < 1500; waited += 10)
 		Sleep(10); // SDL shuts down after this
@@ -3839,6 +4050,28 @@ static DWORD WINAPI network_watch_main(void *arg)
 // While connected, pings the modem once a second. The stream crosses Wi-Fi twice, PS5 to modem and
 // modem to PC; Discord on the same PC kept working while the stream fell apart, and only this tells
 // those two legs apart. A ping is 32 bytes, nothing next to the stream.
+static void ping_once(HANDLE icmp, IPAddr to, volatile LONG *sent, volatile LONG *lost, volatile LONG *answers, volatile LONG *max_ms, volatile LONG *last)
+{
+	char data[32] = "Steadcast";
+	char reply[sizeof(ICMP_ECHO_REPLY) + sizeof(data) + 8];
+	DWORD n = IcmpSendEcho(icmp, to, data, sizeof(data), NULL, reply, sizeof(reply), MODEM_PING_TIMEOUT_MS);
+	ICMP_ECHO_REPLY *r = (ICMP_ECHO_REPLY *)reply;
+	InterlockedIncrement(sent);
+	if(!n || r->Status != IP_SUCCESS)
+	{
+		InterlockedIncrement(lost);
+		return;
+	}
+	InterlockedIncrement(answers);
+	LONG ms = (LONG)r->RoundTripTime, old;
+	if(last)
+		*last = ms;
+	while(ms > (old = *max_ms) && InterlockedCompareExchange(max_ms, ms, old) != old)
+		;
+}
+
+static void host_get(char *out, size_t size);
+
 static DWORD WINAPI modem_ping_main(void *arg)
 {
 	(void)arg;
@@ -3847,8 +4080,6 @@ static DWORD WINAPI modem_ping_main(void *arg)
 		return 0;
 	IPAddr gateway = 0;
 	bool was_live = false;
-	char data[32] = "PS Stream";
-	char reply[sizeof(ICMP_ECHO_REPLY) + sizeof(data) + 8];
 	while(!g.quit)
 	{
 		bool live = (g.want_audio || g.want_video) && g.connected;
@@ -3864,29 +4095,20 @@ static DWORD WINAPI modem_ping_main(void *arg)
 			MIB_IPFORWARDROW route;
 			gateway = GetBestRoute(inet_addr("1.1.1.1"), 0, &route) == NO_ERROR ? route.dwForwardNextHop : 0;
 			InterlockedExchange(&g.modem_answers, 0);
+			InterlockedExchange(&g.ps5_answers, 0);
+			InterlockedExchange(&g.ps5_ping_ms, -1);
 			struct in_addr a = { .s_addr = gateway };
 			CHIAKI_LOGI(&g.log, "Modem checks: %s", gateway ? inet_ntoa(a) : "no modem address found");
 			was_live = true;
 		}
-		if(!gateway)
-		{
-			Sleep(MODEM_PING_MS);
-			continue;
-		}
 		DWORD t0 = GetTickCount();
-		DWORD n = IcmpSendEcho(icmp, gateway, data, sizeof(data), NULL, reply, sizeof(reply), MODEM_PING_TIMEOUT_MS);
-		ICMP_ECHO_REPLY *r = (ICMP_ECHO_REPLY *)reply;
-		InterlockedIncrement(&g.modem_sent);
-		if(n && r->Status == IP_SUCCESS)
-		{
-			InterlockedIncrement(&g.modem_answers);
-			LONG ms = (LONG)r->RoundTripTime;
-			LONG old;
-			while(ms > (old = g.modem_max_ms) && InterlockedCompareExchange(&g.modem_max_ms, ms, old) != old)
-				;
-		}
-		else
-			InterlockedIncrement(&g.modem_lost);
+		if(gateway)
+			ping_once(icmp, gateway, &g.modem_sent, &g.modem_lost, &g.modem_answers, &g.modem_max_ms, NULL);
+		char host[256];
+		host_get(host, sizeof(host));
+		IPAddr ps5 = inet_addr(host);
+		if(ps5 != INADDR_NONE && ps5 != gateway)
+			ping_once(icmp, ps5, &g.ps5_sent, &g.ps5_lost, &g.ps5_answers, &g.ps5_max_ms, &g.ps5_ping_ms);
 		DWORD spent = GetTickCount() - t0;
 		if(spent < MODEM_PING_MS)
 			Sleep(MODEM_PING_MS - spent);
@@ -3969,6 +4191,12 @@ static DWORD WINAPI worker_main(void *arg)
 			// A connected PS5 was on purpose or was already on. If it goes away from here, someone
 			// probably turned it off, and it must not come back by itself.
 			may_wake = false;
+			static DWORD device_looked_at;
+			if(GetTickCount() - device_looked_at >= AUDIO_CHOSEN_LOOK_MS)
+			{
+				device_looked_at = GetTickCount();
+				audio_chosen_back();
+			}
 			static DWORD wifi_read_at;
 			if(g.wlan && GetTickCount() - wifi_read_at >= WIFI_REFRESH_MS)
 			{
@@ -4288,6 +4516,8 @@ static void config_set_int(const char *key, int value)
 }
 
 #define RUN_KEY L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+// The app was called PS Stream until 2.0. This value, the exe, the zip and the data folder keep that
+// name: older versions look for them when they update, and settings and pairing stay where they are.
 #define RUN_VALUE L"PS Stream"
 
 static bool win_start_get(void)
@@ -4476,6 +4706,9 @@ static void config_load(void)
 	s->reconnect = config_int("reconnect", 1, 0, 1);
 	s->gamepad = config_int("gamepad", 0, 0, 1);
 	s->touch_swipe = config_int("touch_swipe", 0, 0, 1);
+	s->pad_rumble = config_int("pad_rumble", 100, 0, 200);
+	s->pad_dead = config_int("pad_dead", 5, 0, 30);
+	s->pad_triggers = config_int("pad_triggers", 1, 0, 1);
 	s->wifi_opt = config_int("wifi_opt", 1, 0, 1);
 	// Once, with 1.3.21's presets. Sound only asks the PS5 for a picture nobody sees, and at 2 Mbps it took
 	// four times the Wi-Fi time of the default for nothing. "Low latency" was off on the PC this is made
@@ -4526,6 +4759,9 @@ static void config_save_settings(const Settings *s)
 	config_set_int("reconnect", s->reconnect);
 	config_set_int("gamepad", s->gamepad);
 	config_set_int("touch_swipe", s->touch_swipe);
+	config_set_int("pad_rumble", s->pad_rumble);
+	config_set_int("pad_dead", s->pad_dead);
+	config_set_int("pad_triggers", s->pad_triggers);
 	config_set_int("wifi_opt", s->wifi_opt);
 	config_set_int("autostart_audio", s->autostart_audio);
 	config_set_int("tray", s->tray);
@@ -4872,7 +5108,7 @@ static void update_begin(void);
 
 static void update_auto(void)
 {
-	if(!g.update_ready || g.update_busy || !update_available_here())
+	if(!g.update_ready || g.update_busy || g.fix_running || !update_available_here())
 		return;
 	// The limit on failed tries is for the version that failed. After v0.1.39 couldn't start, v0.1.40
 	// had to be installed by hand, because the count stood in the way of every version after it.

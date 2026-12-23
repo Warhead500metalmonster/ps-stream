@@ -20,10 +20,10 @@ xargs pacman -Ql < "$TMP/pkgs" > "$TMP/files"
 field() { awk -v p="$1" -v f="$2" '/^Name/ {n = $3} n == p && index($0, f) == 1 {sub(/^[^:]*: /, ""); print; exit}' "$TMP/info"; }
 
 {
-	echo "PS Stream - third-party notices"
+	echo "Steadcast - third-party notices"
 	echo "==============================="
 	echo
-	echo "PS Stream is licensed under the GNU Affero General Public License v3 with the OpenSSL"
+	echo "Steadcast is licensed under the GNU Affero General Public License v3 with the OpenSSL"
 	echo "exception (LICENSE.txt). Its source code, including the changes made to chiaki-ng, is at"
 	echo "https://github.com/Warhead500metalmonster/ps-stream"
 	echo
@@ -43,6 +43,9 @@ field() { awk -v p="$1" -v f="$2" '/^Name/ {n = $3} n == p && index($0, f) == 1 
 	echo "FSR upscaling, written after AMD FidelityFX Super Resolution 1.0, https://github.com/GPUOpen-Effects/FidelityFX-FSR"
 	echo "  License: MIT"
 	sed -n '/^\/\/ Copyright (c) 2021 Advanced/,/^\/\/ OUT OF OR/{s/^\/\/ /    /;p}' "$SRC/src/fsr.c"
+	echo "Stick calibration of the DualSense, after DualShock Calibration GUI, https://github.com/dualshock-tools/dualshock-tools.github.io"
+	echo "  License: MIT"
+	sed -n '/^\/\/ Copyright (c) 2024 the_al/,/^\/\/ SOFTWARE\./{s/^\/\/ \{0,1\}/    /;p}' "$SRC/src/pad_fix.c"
 	echo
 	echo "Libraries in the dist folder"
 	echo "----------------------------"

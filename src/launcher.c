@@ -39,7 +39,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmd, int show)
 	PROCESS_INFORMATION pi;
 	if(!CreateProcessW(app, line, NULL, NULL, FALSE, 0, NULL, dir, &si, &pi))
 	{
-		MessageBoxW(NULL, L"\"dist\" klasörü bulunamadı. Klasörü bütün olarak tut.", L"PS Stream", MB_ICONERROR);
+		MessageBoxW(NULL, L"\"dist\" klasörü bulunamadı. Klasörü bütün olarak tut.", L"Steadcast", MB_ICONERROR);
 		return 1;
 	}
 	CloseHandle(pi.hThread);

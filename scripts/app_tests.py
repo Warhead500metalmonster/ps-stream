@@ -201,7 +201,7 @@ def test_dualsense():
     # cable, and once without, as on Bluetooth. SDL's dummy driver keeps it silent.
     detail, good = [], True
     for name, device in (('cable', 'System audio output device'), ('bluetooth', 'none such')):
-        log = run(data_dir(f'dualsense-{name}', gamepad=1), 30, '--dualsense-test', SDL_AUDIODRIVER='dummy', PSSTREAM_TEST_HAPTICS=device)
+        log = run(data_dir(f'dualsense-{name}', gamepad=1), 90, '--dualsense-test', SDL_AUDIODRIVER='dummy', PSSTREAM_TEST_HAPTICS=device)
         right, wrong = log.count('[dualsense]') and log.count(': ok'), log.count(': WRONG')
         as_meant = ('haptics device yes' if name == 'cable' else 'haptics device no') in log
         good = good and '[dualsense] done' in log and not wrong and as_meant

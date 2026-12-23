@@ -1,4 +1,4 @@
-# Builds PS Stream on GitHub, so every release comes from the code in this repo, built the same way.
+# Builds Steadcast on GitHub, so every release comes from the code in this repo, built the same way.
 #
 # Every push to main and every pull request is built to check that it compiles.
 # Pushing a tag like v0.1.40 also publishes it: the tag must match APP_VERSION in src/main.c, and
@@ -125,7 +125,7 @@ jobs:
           zip=$(find out -name "PS-Stream-$tag-windows-x64.zip")
           [ -n "$zip" ] || { echo "::error::The zip wasn't built"; exit 1; }
           sha256sum "$zip"
-          gh release create "$tag" "$zip" --title "PS Stream $tag" --notes-file "release-notes/$tag.md" --latest
+          gh release create "$tag" "$zip" --title "Steadcast $tag" --notes-file "release-notes/$tag.md" --latest
           # The app only installs a file whose checksum GitHub lists, so check it's there and right
           want=$(sha256sum "$zip" | cut -d' ' -f1)
           got=$(gh release view "$tag" --json assets --jq '.assets[0].digest')

@@ -41,8 +41,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: PS Stream sürümü / PS Stream version
-      description: "log.txt içindeki son \"PS Stream ... started\" satırında yazar. / It is on the last \"PS Stream ... started\" line of log.txt."
+      label: Steadcast sürümü / Steadcast version
+      description: "log.txt içindeki son \"Steadcast ... started\" satırında yazar. / It is on the last \"Steadcast ... started\" line of log.txt."
       placeholder: "1.3.9"
     validations:
       required: true
