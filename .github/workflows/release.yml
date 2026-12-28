@@ -36,7 +36,7 @@ jobs:
           install: >-
             git make
             mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-curl mingw-w64-x86_64-json-c mingw-w64-x86_64-libevent mingw-w64-x86_64-miniupnpc
+            mingw-w64-x86_64-curl
             mingw-w64-x86_64-openssl mingw-w64-x86_64-opus mingw-w64-x86_64-python mingw-w64-x86_64-ffmpeg mingw-w64-x86_64-speexdsp
 
       # MSYS2 now gives sdl2-compat for SDL2: an SDL2.dll that loads SDL3.dll at run time. That build of
@@ -57,6 +57,13 @@ jobs:
           pacman -U --noconfirm --needed "$repo-abseil-cpp-20260817.0-1-any.pkg.tar.zst" \
             "$repo-protobuf-36.2-2-any.pkg.tar.zst" "$repo-python-protobuf-7.36.2-1-any.pkg.tar.zst"
           protoc --version
+
+      # Gone from the list on 2026-12-28, the same way. These are the versions the app is tested with.
+      - name: Install json-c, libevent and miniupnpc
+        run: |
+          repo=https://repo.msys2.org/mingw/mingw64/mingw-w64-x86_64
+          pacman -U --noconfirm --needed "$repo-json-c-0.19-2-any.pkg.tar.zst" \
+            "$repo-libevent-2.1.13-1-any.pkg.tar.zst" "$repo-miniupnpc-2.3.3-4-any.pkg.tar.zst"
 
       - name: Check the version
         id: version
