@@ -38,6 +38,11 @@ cp "$SCRIPTS/video_loop_test.c" "$T/"
 gcc -O1 -DPB_C99_STATIC_ASSERT $INC "$T/video_loop_test.c" -o "$OUT/video-loop-test.exe"
 "$OUT/video-loop-test.exe"
 
+# Packets and pictures that end too early
+gcc -O1 -DPB_C99_STATIC_ASSERT $INC "$SCRIPTS/damaged_data_test.c" "$BUILD/chiaki/lib/libchiaki.a" "$BUILD/chiaki/third-party/libjerasure.a" \
+	"$BUILD/chiaki/third-party/libgf_complete.a" "$BUILD/chiaki/third-party/nanopb/libprotobuf-nanopb.a" -lcrypto -lws2_32 -lbcrypt -o "$OUT/damaged-data-test.exe"
+"$OUT/damaged-data-test.exe"
+
 # Frame generation, on Windows' software graphics device, as a build machine has no graphics card
 gcc -O2 -Wall "$SCRIPTS/framegen_test.c" -ld3d11 -ldxgi -luuid -o "$OUT/framegen-test.exe"
 "$OUT/framegen-test.exe" warp

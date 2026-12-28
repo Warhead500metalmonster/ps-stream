@@ -51,7 +51,7 @@
 #endif
 #define UI_H 662
 
-#define COLOR(a, r, g, b) ((ARGB)(((a) << 24) | ((r) << 16) | ((g) << 8) | (b)))
+#define COLOR(a, r, g, b) ((ARGB)(((ARGB)(a) << 24) | ((ARGB)(r) << 16) | ((ARGB)(g) << 8) | (ARGB)(b)))
 #define WHITE(a) COLOR(a, 255, 255, 255)
 #define C_TEXT WHITE(255)
 #define C_MUTED WHITE(165)

@@ -52,7 +52,7 @@
 
 // Below this rate we are outside what chiaki-ng offers, so a console that refuses to start
 // gets a second try with it.
-#define APP_VERSION "2.1.0"
+#define APP_VERSION "2.1.1"
 #define UPDATE_RECHECK_MS (6 * 60 * 60 * 1000)
 #define UPDATE_TRIES 6
 #define UPDATE_RETRY_MS 20000
@@ -2016,7 +2016,7 @@ static DWORD WINAPI video_thread_main(void *arg)
 	LONG pictures = 0, stall_fed = g.frames_fed, stall_pictures = 0, stall_asks = 0;
 	double stall_since = now_ms(), stall_asked_at = 0;
 	double damaged_since = 0; // when pictures built on a lost frame started coming, 0 while they're whole
-	AVFrame *queue[VIDEO_QUEUE_MAX];
+	AVFrame *queue[VIDEO_QUEUE_MAX] = { 0 };
 	int queue_n = 0;
 	double show_at = 0; // when the next queued picture may be drawn
 	double frame_ms = 1000.0 / (g.video_stream_fps ? g.video_stream_fps : 30);

@@ -232,6 +232,41 @@ index af91910..52da771 100644
  					frame_cb = audio_receiver->session->audio_sink.frame_cb;
  					frame_cb_user = audio_receiver->session->audio_sink.user;
  					deliver_buf = NULL;
+diff --git a/lib/src/bitstream.c b/lib/src/bitstream.c
+index a839fca..30bab7f 100644
+--- a/lib/src/bitstream.c
++++ b/lib/src/bitstream.c
+@@ -348,6 +348,8 @@ static bool slice_set_reference_frame_h265(ChiakiBitstream *bitstream, uint8_t *
+ 		{
+ 			vl_rbsp_ue(&rbsp); // delta_poc_s0_minus1[i]
+ 			uint32_t *d = (uint32_t*)rbsp.nal.data;
++			if(rbsp.nal.data < data + 8 || rbsp.nal.invalid_bits < -32 || rbsp.nal.invalid_bits > 31)
++				return false; // a slice too short to hold it
+ 			uint64_t hi = ntohl(d[-2]);
+ 			uint64_t lo = ntohl(d[-1]);
+ 			uint64_t buffer = lo | (hi << 32);
+@@ -380,12 +382,19 @@ bool chiaki_bitstream_header(ChiakiBitstream *bitstream, uint8_t *data, unsigned
+ 	if(bitstream->codec == CHIAKI_CODEC_H264)
+ 	{
+ 		memset(&bitstream->h264, 0, sizeof(bitstream->h264));
+-		return header_h264(bitstream, data, size);
++		if(header_h264(bitstream, data, size))
++			return true;
++		// What was refused must not be used as a number of bits to read from every picture
++		memset(&bitstream->h264, 0, sizeof(bitstream->h264));
++		return false;
+ 	}
+ 	else
+ 	{
+ 		memset(&bitstream->h265, 0, sizeof(bitstream->h265));
+-		return header_h265(bitstream, data, size);
++		if(header_h265(bitstream, data, size))
++			return true;
++		memset(&bitstream->h265, 0, sizeof(bitstream->h265));
++		return false;
+ 	}
+ }
+ 
 diff --git a/lib/src/ctrl.c b/lib/src/ctrl.c
 index 6a3b762..af24fe2 100644
 --- a/lib/src/ctrl.c
@@ -683,6 +718,42 @@ index 8d08894..e3dd679 100644
  CHIAKI_EXPORT ChiakiFfmpegFrame chiaki_ffmpeg_decoder_pull_frame(ChiakiFfmpegDecoder *decoder, int32_t *frames_lost)
  {
  	chiaki_mutex_lock(&decoder->mutex);
+diff --git a/lib/src/frameprocessor.c b/lib/src/frameprocessor.c
+index 47f0061..751f34c 100644
+--- a/lib/src/frameprocessor.c
++++ b/lib/src/frameprocessor.c
+@@ -64,7 +64,7 @@ CHIAKI_EXPORT void chiaki_frame_processor_fini(ChiakiFrameProcessor *frame_proce
+ 	free(frame_processor->unit_slots);
+ }
+ 
+-CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProcessor *frame_processor, ChiakiTakionAVPacket *packet)
++static ChiakiErrorCode frame_alloc(ChiakiFrameProcessor *frame_processor, ChiakiTakionAVPacket *packet)
+ {
+ 	if(packet->units_in_frame_total < packet->units_in_frame_fec)
+ 	{
+@@ -147,6 +147,22 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProc
+ 	return CHIAKI_ERR_SUCCESS;
+ }
+ 
++CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_alloc_frame(ChiakiFrameProcessor *frame_processor, ChiakiTakionAVPacket *packet)
++{
++	ChiakiErrorCode err = frame_alloc(frame_processor, packet);
++	if(err != CHIAKI_ERR_SUCCESS)
++	{
++		// The counts are of the refused frame while the memory is of the one before. Units went in and
++		// flushing read past the end of it.
++		frame_processor->units_source_expected = 0;
++		frame_processor->units_fec_expected = 0;
++		frame_processor->units_source_received = 0;
++		frame_processor->units_fec_received = 0;
++		frame_processor->flushed = true;
++	}
++	return err;
++}
++
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_frame_processor_put_unit(ChiakiFrameProcessor *frame_processor, ChiakiTakionAVPacket *packet)
+ {
+ 	if(packet->unit_index >= packet->units_in_frame_total)
 diff --git a/lib/src/packetstats.c b/lib/src/packetstats.c
 index 58ef4c6..81704e7 100644
 --- a/lib/src/packetstats.c
@@ -933,7 +1004,7 @@ index afa1a60..553b4be 100644
  	{
  		CHIAKI_LOGE(stream_connection->log, "StreamConnection failed to send controller connection");
 diff --git a/lib/src/takion.c b/lib/src/takion.c
-index 38f9f5d..adec843 100644
+index 38f9f5d..449f7e6 100644
 --- a/lib/src/takion.c
 +++ b/lib/src/takion.c
 @@ -42,10 +42,19 @@
@@ -1259,6 +1330,18 @@ index 38f9f5d..adec843 100644
  		if(err != CHIAKI_ERR_SUCCESS)
  			return err;
  	}
+@@ -1785,6 +1874,11 @@ static ChiakiErrorCode av_packet_parse(bool v12, ChiakiTakionAVPacket *packet, C
+ 		//av_size -= 2;
+ 	}
+ 
++	// Neither is part of the header size checked above. A packet that ends here left a size below 0,
++	// which is a huge one.
++	if(av_size <= (packet->uses_nalu_info_structs ? 3u : 0u) + (v12 && !packet->is_video ? 1u : 0u))
++		return CHIAKI_ERR_BUF_TOO_SMALL;
++
+ 	if(packet->uses_nalu_info_structs)
+ 	{
+ 		av += 3;
 diff --git a/lib/src/takionsendbuffer.c b/lib/src/takionsendbuffer.c
 index 5cee13c..106d00b 100644
 --- a/lib/src/takionsendbuffer.c
@@ -1661,3 +1744,70 @@ index ed3cc76..4b25315 100644
  			CHIAKI_LOGV(video_receiver->log, "Added reference %c frame %d", slice.slice_type == CHIAKI_BITSTREAM_SLICE_I ? 'I' : 'P', (int)video_receiver->frame_index_cur);
  		}
  	}
+diff --git a/lib/src/vl_rbsp.h b/lib/src/vl_rbsp.h
+index 6deb965..74e0e80 100644
+--- a/lib/src/vl_rbsp.h
++++ b/lib/src/vl_rbsp.h
+@@ -79,6 +79,10 @@ vl_vlc_fillbits(struct vl_vlc *vlc)
+ {
+    assert(vlc);
+ 
++   /* a damaged header can make the reader take more than there was, which leaves the buffer empty */
++   if (vlc->invalid_bits > 32)
++      vlc->invalid_bits = 32;
++
+    /* as long as the buffer needs to be filled */
+    while (vlc->invalid_bits > 0) {
+       unsigned bytes_left = vlc->end - vlc->data;
+@@ -135,7 +139,8 @@ vl_vlc_init(struct vl_vlc *vlc, const void *input, unsigned size)
+ static inline unsigned
+ vl_vlc_valid_bits(struct vl_vlc *vlc)
+ {
+-   return 32 - vlc->invalid_bits;
++   /* never below 0, which would be billions here and keep the loops that count it down running */
++   return vlc->invalid_bits < 32 ? 32 - vlc->invalid_bits : 0;
+ }
+ 
+ /**
+@@ -260,8 +265,8 @@ vl_vlc_search_byte(struct vl_vlc *vlc, unsigned num_bits, uint8_t value)
+ static inline void
+ vl_vlc_removebits(struct vl_vlc *vlc, unsigned pos, unsigned num_bits)
+ {
+-   uint64_t lo = (vlc->buffer & (UINT64_MAX >> (pos + num_bits))) << num_bits;
+-   uint64_t hi = (vlc->buffer & (UINT64_MAX << (64 - pos)));
++   uint64_t lo = pos + num_bits < 64 ? (vlc->buffer & (UINT64_MAX >> (pos + num_bits))) << num_bits : 0;
++   uint64_t hi = pos ? vlc->buffer & (UINT64_MAX << (64 - pos)) : 0; /* a shift by 64 keeps everything */
+    vlc->buffer = lo | hi;
+    vlc->invalid_bits += num_bits;
+ }
+@@ -277,7 +282,7 @@ vl_vlc_limit(struct vl_vlc *vlc, unsigned bits_left)
+    vl_vlc_fillbits(vlc);
+    if (bits_left < vl_vlc_valid_bits(vlc)) {
+       vlc->invalid_bits = 32 - bits_left;
+-      vlc->buffer &= ~0L << (vlc->invalid_bits + 32);
++      vlc->buffer &= bits_left ? UINT64_MAX << (vlc->invalid_bits + 32) : 0; /* long has 32 bits on Windows */
+       vlc->end = vlc->data;
+       vlc->bytes_left = 0;
+    } else {
+@@ -360,7 +365,7 @@ static inline void vl_rbsp_fillbits(struct vl_rbsp *rbsp)
+    rbsp->escaped = 16;
+    bits = vl_vlc_valid_bits(&rbsp->nal);
+    for (i = valid + 24; i <= bits; i += 8) {
+-      if ((vl_vlc_peekbits(&rbsp->nal, i) & 0xffffff) == 0x3) {
++      if (i >= 8 && (vl_vlc_peekbits(&rbsp->nal, i) & 0xffffff) == 0x3) {
+          vl_vlc_removebits(&rbsp->nal, i - 8, 8);
+          rbsp->escaped = bits - i;
+          bits -= 8;
+@@ -393,9 +398,10 @@ static inline unsigned vl_rbsp_ue(struct vl_rbsp *rbsp)
+ 
+    vl_rbsp_fillbits(rbsp);
+    while (!vl_vlc_get_uimsbf(&rbsp->nal, 1))
+-      ++bits;
++      if (++bits > 31)
++         return 0; /* no such number, or the data ended: that read zeros here forever */
+ 
+-   return (1 << bits) - 1 + vl_rbsp_u(rbsp, bits);
++   return (1u << bits) - 1 + vl_rbsp_u(rbsp, bits);
+ }
+ 
+ /**
